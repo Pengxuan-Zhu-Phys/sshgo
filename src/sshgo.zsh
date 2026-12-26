@@ -123,12 +123,12 @@ _sshgo_command_help() {
       example='sshgo setup example vscode-server --dry-run' example_hint='Preview the VS Code settings' ;;
     download)
       title='Download files'
-      details=('Download a remote file or directory over SFTP.'
+      details=('Download a file or directory with automatic compression and verification.'
         'LOCAL defaults to the current directory. Existing files may be overwritten.')
       example='sshgo --download example /remote/file ./downloads/' example_hint='Download into ./downloads/' ;;
     upload)
       title='Upload files'
-      details=('Upload a local file or directory over SFTP.'
+      details=('Upload a file or directory with automatic compression and verification.'
         'REMOTE defaults to the saved upload directory, then the remote home.'
         'Use sshgo setup HOST upload-dir DIR to set the default.'
         'Existing files may be overwritten.')
@@ -175,6 +175,13 @@ _sshgo_command_help() {
   _sshgo_ui 1 section 'OPTIONS'
   _sshgo_ui 1 command '-h, --help' 'Show this message and exit.'
   case "$topic" in
+    upload|download)
+      _sshgo_ui 1 command '--archive' 'Force compression on every block'
+      _sshgo_ui 1 command '--verify' 'Fail if SHA-256 verification is unavailable'
+      _sshgo_ui 1 command '--atomic' 'Require one rename and reject nonempty directory merges'
+      _sshgo_ui 1 hint 'By default, files are replaced individually when merging directories.'
+      _sshgo_ui 1 hint 'Streaming needs Python 3.9+ on both ends and regular files or directories.'
+      _sshgo_ui 1 hint 'Any option above disables SFTP fallback. Use -- before literal option names.' ;;
     setup|warpify|vscode-server)
       _sshgo_ui 1 command '--dry-run' 'Preview changes without creating files' ;;
   esac
@@ -536,6 +543,43 @@ SH
   printf 'sh -c %s sshgo-session %s %s\n' "${(qq)script}" "${(qq)1}" "${(qq)2}"
 }
 
+# Compatibility path for hosts without a streaming endpoint.
+_sshgo_sftp() {
+  local mode="$1" target="$2" local_path="$3" remote_path="$4" auth="$5"
+  local remote_operand local_operand ch
+  local -i i
+  if [[ "$mode" == download ]]; then
+    # scp's SFTP download expands glob characters; escape literal names.
+    remote_operand=''
+    for (( i=1; i<=${#remote_path}; i++ )); do
+      ch="${remote_path[i]}"
+      case "$ch" in
+        '\'|'*'|'?'|'['|']') remote_operand+="\\$ch" ;;
+        *) remote_operand+="$ch" ;;
+      esac
+    done
+    remote_operand="${target}:${remote_operand}"
+  else
+    remote_operand="${target}:${remote_path}"
+  fi
+  # Local relative names containing ':' or starting with '-' must stay local.
+  local_operand="$local_path"
+  [[ "$local_operand" == /* ]] || local_operand="./$local_operand"
+  local -a scp_args
+  # OpenSSH 8.9 needs -s; later versions also accept it and default to SFTP.
+  scp_args=(-s -r)
+  if [[ "$mode" == download ]]; then
+    scp_args+=("$remote_operand" "$local_operand")
+  else
+    scp_args+=("$local_operand" "$remote_operand")
+  fi
+  if [[ -n "$auth" ]]; then
+    command /usr/bin/scp -S "$auth" "${scp_args[@]}"
+  else
+    command /usr/bin/scp "${scp_args[@]}"
+  fi
+}
+
 sshgo() {
   local mode=connect target choice host ssh_config account hostname port
   local usage='' installed_version
@@ -543,7 +587,7 @@ sshgo() {
   local upload_dir_usage='sshgo setup HOST upload-dir [DIR|--clear]'
   local screen_usage=$'sshgo [--manual] HOST --screen [NAME]\n       sshgo [--manual] HOST --screen <new|resume|detach> [NAME]\n       sshgo [--manual] HOST --screen list'
   local -i use_keyring=1 min_args=1 max_args=1
-  local -a hosts
+  local -a hosts transfer_options
   if [[ "${1-}" == --manual ]]; then
     use_keyring=0
     shift
@@ -555,8 +599,8 @@ sshgo() {
   local -i pick_host=$(( $# == 0 ))
   case "${1-}" in
     --speed) mode=speed; usage='sshgo [--manual] --speed HOST [MiB]'; max_args=2 ;;
-    --download) mode=download; usage='sshgo [--manual] --download HOST REMOTE [LOCAL]'; min_args=2; max_args=3 ;;
-    --upload) mode=upload; usage='sshgo [--manual] --upload HOST LOCAL [REMOTE]'; min_args=2; max_args=3 ;;
+    --download) mode=download; usage='sshgo [--manual] --download HOST REMOTE [LOCAL] [OPTIONS]'; min_args=2; max_args=3 ;;
+    --upload) mode=upload; usage='sshgo [--manual] --upload HOST LOCAL [REMOTE] [OPTIONS]'; min_args=2; max_args=3 ;;
     show) mode=show; usage='sshgo show HOST' ;;
     doctor) mode=doctor; usage='sshgo doctor HOST' ;;
     export) mode=export; usage='sshgo export FILE.yaml' ;;
@@ -580,6 +624,23 @@ sshgo() {
   esac
   if [[ "$mode" != connect || "${1-}" == -- ]]; then
     shift
+  fi
+  if [[ "$mode" == (upload|download) ]]; then
+    local -a operands
+    local arg
+    local -i literal=0
+    for arg in "$@"; do
+      if (( ! literal )); then
+        case "$arg" in
+          --) literal=1; continue ;;
+          --archive|--verify|--atomic) transfer_options+=("$arg"); continue ;;
+          --help) ;;
+          --*) _sshgo_ui 2 error "Unknown transfer option: $arg"; return 2 ;;
+        esac
+      fi
+      operands+=("$arg")
+    done
+    set -- "${operands[@]}"
   fi
   if [[ "$mode" == connect && -n "${1-}" && "$1" != -* && "${2-}" == --screen ]]; then
     mode=screen usage="$screen_usage" max_args=3
@@ -930,6 +991,9 @@ sshgo() {
         hostname) _sshgo_ui 1 field 'Hostname' "$value" ;;
         user) _sshgo_ui 1 field 'User' "$value" ;;
         port) _sshgo_ui 1 field 'Port' "$value" ;;
+        controlmaster) _sshgo_ui 1 field 'ControlMaster' "$value" ;;
+        controlpersist) _sshgo_ui 1 field 'ControlPersist' "$value" ;;
+        controlpath) _sshgo_ui 1 field 'ControlPath' "$value" ;;
         proxyjump) _sshgo_ui 1 field 'ProxyJump' "$value" ;;
         identityfile) _sshgo_ui 1 field 'IdentityFile' "$value" ;;
         identitiesonly) _sshgo_ui 1 field 'IdentitiesOnly' "$value" ;;
@@ -963,21 +1027,11 @@ sshgo() {
       _sshgo_ui 2 hint "Usage: $usage"
       return 2
     fi
-    local local_path remote_path remote_operand local_operand ch
-    local -i i rc=0
+    local local_path remote_path
+    local -i rc=0
     if [[ "$mode" == download ]]; then
       remote_path="$1"
       local_path="${2-.}"
-      # scp's SFTP download expands glob characters; escape literal names.
-      remote_operand=''
-      for (( i=1; i<=${#remote_path}; i++ )); do
-        ch="${remote_path[i]}"
-        case "$ch" in
-          '\'|'*'|'?'|'['|']') remote_operand+="\\$ch" ;;
-          *) remote_operand+="$ch" ;;
-        esac
-      done
-      remote_operand="${target}:${remote_operand}"
     else
       local_path="$1"
       if [[ ! -e "$local_path" ]]; then
@@ -994,18 +1048,6 @@ sshgo() {
           remote_path=.
         fi
       fi
-      remote_operand="${target}:${remote_path}"
-    fi
-    # Local relative names containing ':' or starting with '-' must stay local.
-    local_operand="$local_path"
-    [[ "$local_operand" == /* ]] || local_operand="./$local_operand"
-    local -a scp_args
-    # OpenSSH 8.9 needs -s; later versions also accept it and default to SFTP.
-    scp_args=(-s -r)
-    if [[ "$mode" == download ]]; then
-      scp_args+=("$remote_operand" "$local_operand")
-    else
-      scp_args+=("$local_operand" "$remote_operand")
     fi
     _sshgo_ui 2 header "${mode:u}"
     _sshgo_ui 2 field 'Server' "$target"
@@ -1017,10 +1059,25 @@ sshgo() {
       _sshgo_ui 2 field 'To' "$remote_path"
     fi
     _sshgo_ui 2 blank
-    if (( managed )); then
-      command /usr/bin/scp -S "$auth" "${scp_args[@]}" || rc=$?
+    local transport=/usr/bin/ssh helper="${auth:h}/sshgo-transfer.py"
+    (( managed )) && transport="$auth"
+    # Exit 78 is reserved for unavailable streaming support before any data
+    # was sent. Never retry an interrupted or failed transfer via scp.
+    if [[ -r "$helper" ]] && command -v python3 >/dev/null 2>&1; then
+      command python3 -I "$helper" "$transport" "$target" "$mode" "$local_path" "$remote_path" \
+        "${transfer_options[@]}" || rc=$?
     else
-      command /usr/bin/scp "${scp_args[@]}" || rc=$?
+      rc=78
+    fi
+    if (( rc == 78 )); then
+      if (( ${#transfer_options} )); then
+        _sshgo_ui 2 error 'Transfer options require the SSHGo helper and Python 3.9+ on both ends.'
+        return 1
+      fi
+      _sshgo_ui 2 hint 'Using SFTP without SHA-256 verification or staged delivery.'
+      rc=0
+      (( managed )) || auth=''
+      _sshgo_sftp "$mode" "$target" "$local_path" "$remote_path" "$auth" || rc=$?
     fi
     if (( rc != 0 )); then
       _sshgo_ui 2 error "Transfer failed (exit $rc)."

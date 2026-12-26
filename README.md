@@ -1,6 +1,6 @@
 # sshgo
 
-SSH connection picker, file transfers and download speed tests for macOS, Ubuntu and Debian. It uses your existing OpenSSH configuration and SSH keys. Transfers require OpenSSH 8.9 or newer with SFTP support on the server.
+SSH connection picker, file transfers and download speed tests for macOS, Ubuntu and Debian. It uses your existing OpenSSH configuration and SSH keys. Use OpenSSH 8.9 or newer. File transfers automatically use streaming or fall back to SFTP when streaming is unavailable.
 
 ## Install
 
@@ -8,7 +8,7 @@ The Debian package can be built on macOS, Ubuntu or Debian with Python 3:
 
 ```sh
 ./scripts/build-deb.sh
-sudo apt install ./dist/sshgo_1.0.4_all.deb
+sudo apt install ./dist/sshgo_1.0.5_all.deb
 ```
 
 Run the `apt install` command on an Ubuntu or Debian machine. A Homebrew tap and a signed APT repository can be prepared as described below; they are not automatically published.
@@ -47,11 +47,52 @@ sshgo --help
 
 `sshgo show HOST` displays selected settings resolved by OpenSSH, such as the hostname, user, port, jump host and identity file paths. It also displays SSHGo's saved `RemoteRoot` and `UploadDir`. It does not display passwords, key contents or arbitrary configured commands. To connect to an alias that shares a command name, put `--` before the alias, as in `sshgo -- session`.
 
-Transfers support files and directories. Existing destination files can be overwritten. `scp -r` follows symbolic links when traversing directories. Quote paths containing spaces or shell metacharacters. Downloads default to the current local directory.
+## File transfers
+
+Upload and download files or folders with the same commands. Quote paths containing spaces or shell metacharacters. Downloads default to the current local directory.
+
+```sh
+sshgo --upload example ./inputs
+sshgo --download example /scratch/run-42/results.json
+sshgo --upload example ./inputs/. /scratch/run-42/
+```
+
+SSHGo sends the directory tree over one SSH connection. Each block is sampled to skip compression when it saves little space. The receiver rereads the staged files and checks SHA-256 before publishing anything. The printed digest covers the file contents or, for a directory, the relative names, empty directories and file digests.
+
+An existing destination directory receives the source under its original name. Use `dir/.` or `.` to copy just the contents. A new destination path sets the name explicitly. A trailing slash on the destination requires an existing directory. Files and new directories are published with one rename. When merging into an existing directory, SSHGo checks the whole tree for conflicts first, then replaces entries individually. Unrelated files remain. SSHGo refuses to overwrite a target without write access. Replacements keep the more restrictive permission bits of the source and destination. A failure during the merge can leave some entries updated.
+
+Streaming requires Python 3.9+ locally and a remote account that can run `python3` 3.9+ over SSH. No remote installation is needed. Leave room for a staged copy. Streaming accepts regular files and directories, including hidden entries. It rejects symbolic links and special files and does not preserve owners, timestamps or extended attributes.
+
+If the helper or Python is unavailable or OpenSSH reports an SFTP-only account before transfer, SSHGo announces a fallback to SFTP. This uses `scp -r`, which follows symbolic links and can overwrite files without staging or a SHA-256 check. Authentication failures, interrupted transfers and checksum errors never trigger a retry. If the connection drops after a remote rename but before confirmation, check the destination before retrying.
+
+### Optional transfer requirements
+
+Use these options only when you need a specific guarantee. Any of them disables SFTP fallback. Use `--` before a path that looks like an option.
+
+| Option | Behavior |
+| --- | --- |
+| `--archive` | Force compression on every block. |
+| `--verify` | Fail if the transfer cannot be verified with SHA-256. |
+| `--atomic` | Require one rename. Refuse to merge into a nonempty directory. |
 
 Use `sshgo setup HOST upload-dir DIR` to save an existing absolute directory on the remote host. `sshgo --upload HOST LOCAL` uses that directory if set and otherwise uses the remote home. An explicit `REMOTE` argument takes precedence. Run `sshgo setup HOST upload-dir` to view the setting or append `--clear` to remove it.
 
 If you already have a shell function or alias named `sshgo`, it may take precedence over the installed executable. Remove that existing definition or call the executable by its installed path when migrating.
+
+### Reusing connections
+
+`sshgo show HOST` reports the effective OpenSSH `ControlMaster`, `ControlPersist` and, when configured, `ControlPath`. These are settings. To check a running master use `ssh -O check HOST`.
+
+For repeated commands or transfers, opt in per alias in your own `~/.ssh/config`. Keep the socket in a private directory such as `~/.ssh` with mode 700. Use a separate path for aliases with different authentication or routing policies.
+
+```sshconfig
+Host example
+  ControlMaster auto
+  ControlPath ~/.ssh/sshgo-%n-%C
+  ControlPersist 60s
+```
+
+Subsequent sessions can use the existing authenticated connection until the idle timeout. Use `ssh -O exit example` to close it. SSHGo leaves these settings to OpenSSH. The fresh connection probe in `doctor` and the dedicated tunnel disable connection sharing.
 
 ## Passwords and host keys
 
@@ -136,7 +177,7 @@ On Debian or Ubuntu, install `apt-utils`, `dpkg-dev`, `gnupg`, `gzip` and Python
 
 ```sh
 ./scripts/build-deb.sh
-./scripts/build-apt-repo.sh dist/apt-repo YOUR_KEY_FINGERPRINT dist/sshgo_1.0.4_all.deb
+./scripts/build-apt-repo.sh dist/apt-repo YOUR_KEY_FINGERPRINT dist/sshgo_1.0.5_all.deb
 ```
 
 The output path must not already exist. The generated snapshot includes `Packages`, `Release`, `InRelease`, `Release.gpg`, the public key, and the package. Multiple `.deb` arguments preserve multiple package versions in a snapshot. Publish this directory to an HTTPS static host such as GitHub Pages. Configure clients with the verified public key using APT's `signed-by` option; never commit a private signing key. Repository creation, key management, hosting, and deployment are not performed by the build script.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- Automatically stream uploads and downloads over one SSH connection with adaptive compression, SHA-256 verification and staged delivery. Merge existing folders entry by entry. Fall back to SFTP if streaming support is unavailable before transfer.
+- Keep the usual upload and download syntax. Use `--archive` to force compression, `--verify` to require verification or `--atomic` to require a single rename. These options disable fallback.
+- Show effective OpenSSH connection sharing settings with `sshgo show HOST`.
+
 ## 1.0.4 — 2026-11-21
 - Save verified SSH passwords automatically and reuse the keyring independently for each ProxyJump hop.
 - Use `--manual` to bypass the keyring. The previous password-management flags and `setup HOST password-from` are removed.
