@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.5 — 2026-12-27
 - Automatically stream uploads and downloads over one SSH connection with adaptive compression, SHA-256 verification and staged delivery. Merge existing folders entry by entry. Fall back to SFTP if streaming support is unavailable before transfer.
 - Keep the usual upload and download syntax. Use `--archive` to force compression, `--verify` to require verification or `--atomic` to require a single rename. These options disable fallback.
 - Show effective OpenSSH connection sharing settings with `sshgo show HOST`.
