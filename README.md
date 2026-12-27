@@ -8,7 +8,7 @@ The Debian package can be built on macOS, Ubuntu or Debian with Python 3:
 
 ```sh
 ./scripts/build-deb.sh
-sudo apt install ./dist/sshgo_1.0.5_all.deb
+sudo apt install ./dist/sshgo_1.0.6_all.deb
 ```
 
 Run the `apt install` command on an Ubuntu or Debian machine. A Homebrew tap and a signed APT repository can be prepared as described below; they are not automatically published.
@@ -23,6 +23,8 @@ Host example
 
 Each explicit alias gets its own entry in the picker and `--list`. For example, `Host lab work` lists both `lab` and `work`, even if they connect to the same endpoint.
 
+Include-aware listing uses those same aliases, including names brought in by `Include`. A piped `sshgo --list` prints one alias per line in config order. Relative include paths are resolved from `~/.ssh`, and nested includes keep that same directory. `Host * !other` does not list the negated name, and `Host lab` does not list `secretlab`. Recent hosts change the order of the interactive picker only. A piped `--list` and a bare numeric `sshgo N` stay in config order.
+
 ```sh
 sshgo                         # Pick a server
 sshgo --list                  # List servers
@@ -30,8 +32,11 @@ sshgo example                 # Connect
 sshgo show example            # Show connection settings and default directories
 sshgo doctor example          # Diagnose a connection without prompting
 sshgo session example         # Open or resume the remote tmux session named work
+sshgo session example list    # List remote tmux sessions
 sshgo example --screen list    # List remote tmux sessions
+sshgo forget example          # Delete the saved password for that endpoint
 sshgo tunnel example 8888     # Forward remote port 8888 to local port 8888
+sshgo tunnel example 5432 15432 db.internal  # Forward a remote host and port
 sshgo setup example remote-root /scratch/your_username/tools
 sshgo setup example upload-dir /scratch/your_username/incoming
 sshgo setup example warpify --dry-run
@@ -45,7 +50,7 @@ sshgo --version               # Show the installed version
 sshgo --help
 ```
 
-`sshgo show HOST` displays selected settings resolved by OpenSSH, such as the hostname, user, port, jump host and identity file paths. It also displays SSHGo's saved `RemoteRoot` and `UploadDir`. It does not display passwords, key contents or arbitrary configured commands. To connect to an alias that shares a command name, put `--` before the alias, as in `sshgo -- session`.
+`sshgo show HOST` displays selected settings resolved by OpenSSH, such as the hostname, user, port, jump host and identity file paths. Identity files are listed only when the path exists and is not a directory. `ProxyJump none` is omitted. It also displays SSHGo's saved `RemoteRoot` and `UploadDir`. It does not display passwords, key contents, `ProxyCommand`, or arbitrary configured commands. To connect to an alias that shares a command name, put `--` before the alias, as in `sshgo -- session`.
 
 ## File transfers
 
@@ -61,7 +66,7 @@ SSHGo sends the directory tree over one SSH connection. Each block is sampled to
 
 An existing destination directory receives the source under its original name. Use `dir/.` or `.` to copy just the contents. A new destination path sets the name explicitly. A trailing slash on the destination requires an existing directory. Files and new directories are published with one rename. When merging into an existing directory, SSHGo checks the whole tree for conflicts first, then replaces entries individually. Unrelated files remain. SSHGo refuses to overwrite a target without write access. Replacements keep the more restrictive permission bits of the source and destination. A failure during the merge can leave some entries updated.
 
-Streaming requires Python 3.9+ locally and a remote account that can run `python3` 3.9+ over SSH. No remote installation is needed. Leave room for a staged copy. Streaming accepts regular files and directories, including hidden entries. It rejects symbolic links and special files and does not preserve owners, timestamps or extended attributes.
+Streaming requires Python 3.9+ locally and a remote account that can run `python3` 3.9+ over SSH. No remote installation is needed. Leave room for a staged copy. Streaming accepts regular files and directories, including hidden entries. It rejects symbolic links and special files before SSH starts when the source is local, and it does not preserve owners, timestamps or extended attributes. Progress is printed on stderr and is not part of the transferred bytes or the `sshgo-ok` receipt. A repeated directory transfer skips a regular file whose relative path, size, and SHA-256 already match.
 
 If the helper or Python is unavailable or OpenSSH reports an SFTP-only account before transfer, SSHGo announces a fallback to SFTP. This uses `scp -r`, which follows symbolic links and can overwrite files without staging or a SHA-256 check. Authentication failures, interrupted transfers and checksum errors never trigger a retry. If the connection drops after a remote rename but before confirmation, check the destination before retrying.
 
@@ -75,7 +80,7 @@ Use these options only when you need a specific guarantee. Any of them disables 
 | `--verify` | Fail if the transfer cannot be verified with SHA-256. |
 | `--atomic` | Require one rename. Refuse to merge into a nonempty directory. |
 
-Use `sshgo setup HOST upload-dir DIR` to save an existing absolute directory on the remote host. `sshgo --upload HOST LOCAL` uses that directory if set and otherwise uses the remote home. An explicit `REMOTE` argument takes precedence. Run `sshgo setup HOST upload-dir` to view the setting or append `--clear` to remove it.
+Use `sshgo setup HOST upload-dir DIR` to save an existing absolute directory on the remote host. SSHGo checks that path on the remote before saving it. A failed check leaves the saved path unchanged. `sshgo --upload HOST LOCAL` uses that directory if set and otherwise uses the remote home. An explicit `REMOTE` argument takes precedence. Run `sshgo setup HOST upload-dir` to view the setting or append `--clear` to remove it.
 
 If you already have a shell function or alias named `sshgo`, it may take precedence over the installed executable. Remove that existing definition or call the executable by its installed path when migrating.
 
@@ -98,7 +103,9 @@ Subsequent sessions can use the existing authenticated connection until the idle
 
 Run `sshgo HOST` to log in. If a verified host asks for an SSH password, SSHGo tries its saved password once. With a terminal available, you can enter a password when no saved password works. SSHGo saves the new password only after OpenSSH confirms password authentication. It uses macOS Keychain or Linux Secret Service through `secret-tool` (package `libsecret-tools`). Without a Linux keyring, OpenSSH handles passwords interactively.
 
-For a standard `ProxyJump` route, SSHGo applies this behavior to each jump host and the destination separately. Each record uses the SSH user, hostname, and port. Existing keyring entries with matching addresses are reused. One-time codes and private-key passphrases remain interactive. Custom `ProxyCommand` programs handle their own authentication.
+For a standard `ProxyJump` route, SSHGo applies this behavior to each jump host and the destination separately. Each record uses the SSH user, hostname, and port. Existing keyring entries with matching addresses are reused. One-time codes and private-key passphrases remain interactive. A keyboard-interactive password is not written to the keyring. If a saved password is rejected, the next prompt says so. Custom `ProxyCommand` programs handle their own authentication.
+
+`sshgo forget HOST` deletes only that endpoint's sshgo keyring item. It does not open an SSH connection. Pass `--yes` when there is no terminal. Aliases with the same user, hostname, and port share the item. A keyring failure is reported as a failure, not as an empty item.
 
 Use `sshgo --manual HOST` for a connection without reading or saving passwords in the keyring. The same option works before transfer and tunnel commands. OpenSSH prompts to verify new host keys before password authentication.
 
@@ -106,13 +113,13 @@ The optional speed test uses `pv` and measures remote-to-local SSH throughput wi
 
 ## Connection diagnostics and port forwarding
 
-`sshgo doctor HOST` resolves the OpenSSH configuration and tests a fresh direct connection by running `true`. It checks connectivity, verifies the server host key, and attempts non-interactive authentication. It does not try saved passwords or update `known_hosts`. For hosts configured with `ProxyJump` or `ProxyCommand`, it reports the proxy setting and skips the live probe, since the proxy can use its own authentication and trust settings.
+`sshgo doctor HOST` resolves the OpenSSH configuration and tests a fresh connection. A direct host runs `true`. It checks connectivity, verifies the server host key, and attempts non-interactive authentication. It does not use a saved password or update host trust. A `ProxyJump` route is probed hop by hop with `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`, and `CheckHostIP=no`. sshgo never executes a user `ProxyCommand`; it reports that the probe was skipped.
 
-`sshgo tunnel HOST REMOTE_PORT [LOCAL_PORT]` forwards a port on the server's loopback interface to a port on this machine. The local port defaults to the remote port. For example, if Jupyter is running on `thread` at `127.0.0.1:8888`, run `sshgo tunnel thread 8888 8889` and open `http://127.0.0.1:8889`. The tunnel runs in the foreground. Press Ctrl+C to stop it. Use `sshgo --manual tunnel HOST REMOTE_PORT` to leave authentication to OpenSSH.
+`sshgo tunnel HOST REMOTE_PORT [LOCAL_PORT] [REMOTE_HOST]` forwards `REMOTE_HOST:REMOTE_PORT` to `127.0.0.1:LOCAL_PORT`. The local port defaults to the remote port, and the tunnel remote host defaults to `127.0.0.1`. The remote host may be a hostname, an IPv4 address, or a bracketed IPv6 address. After local loopback accepts a connection, sshgo prints `127.0.0.1:<local> -> <remote host>:<remote port> is open`. That ready line is not an HTTP URL. For example, `sshgo tunnel thread 5432 15432 db.internal` forwards the database port, and `sshgo tunnel thread 8888 8889` forwards the server's own port 8888. The tunnel runs in the foreground. Press Ctrl+C to stop it. Use `sshgo --manual tunnel HOST REMOTE_PORT` to leave authentication to OpenSSH.
 
 ## Resume a remote session
 
-`sshgo session HOST [NAME]` creates a named tmux session or attaches to it if it exists. The name defaults to `work`. For example, run `sshgo session example analysis`, detach with the default tmux keys Ctrl+B then d, and run the same command to return to your work. The remote host must have `tmux` on its SSH command PATH.
+`sshgo session HOST [NAME]` creates a named tmux session or attaches to it if it exists. The name defaults to `work`. The actions are `list`, `new`, `resume`, and `detach`. `sshgo session HOST list` only lists sessions; it does not create a session named `list`. For example, run `sshgo session example analysis`, detach with the default tmux keys Ctrl+B then d, and run the same command to return to your work. The remote host must have `tmux` on its SSH command PATH.
 
 `sshgo HOST --screen` opens the same `work` session. Pass a name to open or resume a different session, or use an action:
 
@@ -148,6 +155,8 @@ SSHGo saves these settings locally under `${XDG_CONFIG_HOME:-$HOME/.config}/sshg
 
 Use `sshgo COMMAND --help` for command-specific usage, for example `sshgo doctor --help` or `sshgo --download --help`. For details on a setup action, use `sshgo setup HOST ACTION --help`.
 
+Shell completion uses Include-aware listing. It offers the same aliases as a piped `sshgo --list`, including names brought in by `Include`, and it does not open an SSH connection. Put `src/_sshgo` on `fpath`, or install the Debian or Homebrew package so zsh loads it.
+
 - **Warp SSH extension** uses a stable Warp client. SSHGo links the remote `~/.warp` to `REMOTE_ROOT/warpify`, and Warp installs the matching SSH extension the next time you connect from Warp and accept the prompt. If `~/.warp` already exists at a different location, SSHGo stops so you can review the existing files. Use storage that allows running binaries and creating Unix sockets, and check the [Warp SSH requirements](https://docs.warp.dev/terminal/warpify/ssh).
 - **VS Code Server** uses the Remote-SSH extension. SSHGo prepares `REMOTE_ROOT/vscode-server` and prints a `remote.SSH.serverInstallPath` entry. Merge it into your local VS Code User Settings JSON, then connect using the same SSH alias. VS Code installs the matching server on connect.
 
@@ -177,7 +186,7 @@ On Debian or Ubuntu, install `apt-utils`, `dpkg-dev`, `gnupg`, `gzip` and Python
 
 ```sh
 ./scripts/build-deb.sh
-./scripts/build-apt-repo.sh dist/apt-repo YOUR_KEY_FINGERPRINT dist/sshgo_1.0.5_all.deb
+./scripts/build-apt-repo.sh dist/apt-repo YOUR_KEY_FINGERPRINT dist/sshgo_1.0.6_all.deb
 ```
 
 The output path must not already exist. The generated snapshot includes `Packages`, `Release`, `InRelease`, `Release.gpg`, the public key, and the package. Multiple `.deb` arguments preserve multiple package versions in a snapshot. Publish this directory to an HTTPS static host such as GitHub Pages. Configure clients with the verified public key using APT's `signed-by` option; never commit a private signing key. Repository creation, key management, hosting, and deployment are not performed by the build script.

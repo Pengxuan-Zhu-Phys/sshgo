@@ -97,6 +97,57 @@ class MacKeychain:
         finally:
             self.release(item)
 
+    def exists(self, service, account):
+        # Stay silent. A dialog or -w would put the secret on a readable stream.
+        self.api.SecKeychainSetUserInteractionAllowed(False)
+        value = ctypes.c_void_p()
+        length = ctypes.c_uint32()
+        status = self.find(None, len(service), service, len(account), account,
+                           ctypes.byref(length), ctypes.byref(value), None)
+        if status == 0:
+            self.free(None, value)
+            return True
+        if status == -25300:
+            return False
+        result = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-a", account, "-s", service],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        return result.returncode == 0
+
+    def delete(self, service, account):
+        self.api.SecKeychainSetUserInteractionAllowed(True)
+        try:
+            return self._delete_item(service, account)
+        finally:
+            self.api.SecKeychainSetUserInteractionAllowed(False)
+
+    def _delete_item(self, service, account):
+        item = ctypes.c_void_p()
+        status = self.find(None, len(service), service, len(account), account,
+                           None, None, ctypes.byref(item))
+        if status == -25300:
+            return "absent"
+        if status == 0:
+            deleter = self.api.SecKeychainItemDelete
+            deleter.argtypes = [ctypes.c_void_p]
+            deleter.restype = ctypes.c_int32
+            removed = deleter(item)
+            self.release(item)
+            if removed == 0:
+                return "deleted"
+            if removed == -25300:
+                return "absent"
+        result = subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-a", account, "-s", service],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        if result.returncode == 0:
+            return "deleted"
+        if result.returncode == 44:
+            return "absent"
+        return "error"
+
 
 class SecretService:
     def __init__(self, executable):
@@ -117,19 +168,59 @@ class SecretService:
         )
         return result.returncode == 0
 
+    def exists(self, service, account):
+        result = subprocess.run(
+            [self.executable, "lookup", "service", service, "account", account],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        return result.returncode == 0
+
+    def delete(self, service, account):
+        # clear is non-zero both for a missing item and a dead daemon.
+        try:
+            search = subprocess.run(
+                [self.executable, "search", "service", service, "account", account],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+        except OSError:
+            return "error"
+        if search.returncode != 0:
+            return "error"
+        if not search.stdout.strip():
+            return "absent"
+        try:
+            cleared = subprocess.run(
+                [self.executable, "clear", "service", service, "account", account],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+        except OSError:
+            return "error"
+        if cleared.returncode == 0:
+            return "deleted"
+        return "error"
+
 
 class Credential(socketserver.BaseRequestHandler):
     def handle(self):
         with self.request.makefile("rb") as stream:
             operation = stream.read(1)
             state = self.server
-            if operation == b"L" and not state.tried_saved:
+            if operation == b"Q":
+                self.request.sendall(b"1" if getattr(state, "sent_saved", False) else b"0")
+            elif operation == b"N":
+                if not getattr(state, "noted_interactive", False):
+                    state.noted_interactive = True
+                    self.request.sendall(b"1")
+                else:
+                    self.request.sendall(b"0")
+            elif operation == b"L" and not state.tried_saved:
                 state.tried_saved = True
                 try:
                     secret = state.backend.lookup(state.service, state.account)
                 except OSError:
                     return
                 if usable_password(secret):
+                    state.sent_saved = True
                     self.request.sendall(secret)
             elif operation == b"S":
                 secret = stream.read(1024)
@@ -149,6 +240,19 @@ def exchange(operation):
         stream.shutdown(socket.SHUT_WR)
         with stream.makefile("rb") as response:
             return response.read(1024)
+
+
+def password_like(prompt):
+    if os.environ.get("SSH_ASKPASS_PROMPT"):
+        return False
+    if prompt == os.environ.get(PROMPT_VAR):
+        return False
+    if prompt.startswith("The authenticity of host ") or prompt.startswith("Please type 'yes'"):
+        return False
+    lowered = prompt.lower()
+    if "passphrase" in lowered:
+        return False
+    return "password" in lowered
 
 
 def askpass(prompt):
@@ -181,7 +285,23 @@ def askpass(prompt):
             else:
                 label = prompt
                 if interactive_password:
-                    label = prompt.rstrip() + " (saved on successful login) "
+                    try:
+                        sent = exchange(b"Q")
+                    except OSError:
+                        sent = b"0"
+                    if sent.startswith(b"1"):
+                        label = prompt.rstrip() + " (saved password was rejected) "
+                    else:
+                        label = prompt.rstrip() + " (saved on successful login) "
+                elif password_like(prompt):
+                    try:
+                        note = exchange(b"N")
+                    except OSError:
+                        note = b"0"
+                    if note.startswith(b"1"):
+                        tty.write("sshgo: this prompt is keyboard-interactive "
+                                  "and will not be written to the keyring.\n")
+                        tty.flush()
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", getpass.GetPassWarning)
                     answer = getpass.getpass(label, stream=tty)
@@ -326,6 +446,8 @@ def run_managed(arguments, settings, proxy, backend, depth):
                 state.service = os.fsencode(f"sshgo:ssh:{settings['hostname']}:{settings['port']}")
                 state.account = os.fsencode(settings["user"])
                 state.tried_saved = False
+                state.sent_saved = False
+                state.noted_interactive = False
                 state.pending = None
                 thread = threading.Thread(target=state.serve_forever, kwargs={"poll_interval": 0.05},
                                           daemon=True)
@@ -395,10 +517,49 @@ def transport(arguments):
     return run_managed(forwarded if proxy else arguments, settings, proxy, backend, depth)
 
 
+def _endpoint_key(user, hostname, port):
+    return os.fsencode(f"sshgo:ssh:{hostname}:{port}"), os.fsencode(user)
+
+
+def command_exists(user, hostname, port):
+    service, account = _endpoint_key(user, hostname, port)
+    try:
+        if sys.platform == "darwin":
+            found = MacKeychain().exists(service, account)
+        elif executable := shutil.which("secret-tool"):
+            found = SecretService(executable).exists(service, account)
+        else:
+            return 2
+    except OSError:
+        return 2
+    return 0 if found else 1
+
+
+def command_forget(user, hostname, port):
+    service, account = _endpoint_key(user, hostname, port)
+    try:
+        if sys.platform == "darwin":
+            result = MacKeychain().delete(service, account)
+        elif executable := shutil.which("secret-tool"):
+            result = SecretService(executable).delete(service, account)
+        else:
+            return 1
+    except OSError:
+        return 1
+    return {"deleted": 0, "absent": 4, "error": 1}.get(result, 1)
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["--askpass"]:
             sys.exit(askpass(sys.argv[2]))
+        if sys.argv[1:2] in (["--exists"], ["--forget"]):
+            if len(sys.argv) != 5:
+                sys.exit(2)
+            user, hostname, port = sys.argv[2:5]
+            if sys.argv[1] == "--exists":
+                sys.exit(command_exists(user, hostname, port))
+            sys.exit(command_forget(user, hostname, port))
         arguments = sys.argv[2:] if sys.argv[1:2] == ["--transport"] else sys.argv[1:]
         sys.exit(transport(arguments))
     except KeyboardInterrupt:

@@ -52,11 +52,12 @@ _sshgo_command_help() {
   case "$topic" in
     list)
       title='Saved connections'
-      details=('List explicit host aliases from ~/.ssh/config.'
+      details=('List explicit host aliases from ~/.ssh/config, including Include files.'
         'Print one alias per line when output is redirected.') ;;
     show)
       title='Connection settings'
       details=('Show effective SSH settings and saved per-host settings.'
+        'Identity files are listed only when the path exists.'
         'HOST can be an SSH alias or a number from sshgo --list.') ;;
     manual)
       title='Manual login'
@@ -66,22 +67,29 @@ _sshgo_command_help() {
     doctor)
       title='Connection diagnostics'
       details=('Check reachability, host keys and non-interactive authentication.'
-        'For ProxyJump or ProxyCommand, report the proxy and skip the live probe.')
+        'ProxyJump is probed. A custom ProxyCommand is reported and not run.')
       example='sshgo doctor example' example_hint='Check the connection' ;;
     tunnel)
       title='Port forwarding'
-      details=('Forward a service from remote 127.0.0.1 to local 127.0.0.1.'
-        'LOCAL_PORT defaults to REMOTE_PORT. Ports range from 1 to 65535.'
-        'Press Ctrl+C to close the tunnel.')
-      example='sshgo tunnel example 8888 8889' example_hint='Open remote 8888 on local 8889' ;;
+      details=('Forward REMOTE_HOST:REMOTE_PORT to local 127.0.0.1:LOCAL_PORT.'
+        'REMOTE_HOST defaults to 127.0.0.1. LOCAL_PORT defaults to REMOTE_PORT.'
+        'To set REMOTE_HOST, pass LOCAL_PORT as well. Ports range from 1 to 65535.'
+        'The tunnel stays in the foreground. Press Ctrl+C to stop it.')
+      example='sshgo tunnel example 5432 5432 db' example_hint='Open db:5432 on local 5432' ;;
     session)
       title='Persistent remote session'
-      details=('Open or resume a named tmux session on the remote host.'
-        'NAME defaults to work. Use letters, numbers, underscores or hyphens.'
-        'Start the name with a letter, number or underscore.'
+      details=('Open, list, or resume a named tmux session on the remote host.'
+        'The default action opens or resumes work.'
+        'NAME uses letters, numbers, underscores or hyphens and cannot start with a dash.'
         'Requires a terminal and tmux on the remote host.'
         'Detach with Ctrl+B, then d. Reconnect with the same command.')
       example='sshgo session example analysis' example_hint='Open or resume analysis' ;;
+    forget)
+      title='Delete a saved password'
+      details=('Delete the keyring item for the resolved user, hostname and port.'
+        'Aliases that share that endpoint share the item.'
+        'Pass --yes to skip the confirmation prompt.')
+      example='sshgo forget example' example_hint='Delete the saved password' ;;
     screen)
       title='Persistent remote sessions'
       details=('Open or resume a remote tmux session. NAME defaults to work.'
@@ -105,6 +113,7 @@ _sshgo_command_help() {
     upload-dir)
       title='Default upload directory'
       details=('Use an existing absolute directory on the remote host.'
+        'The directory is checked on the remote host before the path is saved.'
         'Omit DIR to show the saved path. Use --clear to remove it.'
         'An explicit destination passed to --upload takes precedence.')
       example='sshgo setup example upload-dir /scratch/alice/incoming' example_hint='Save the upload destination' ;;
@@ -157,7 +166,7 @@ _sshgo_command_help() {
   _sshgo_ui 1 header "$title"
   for detail in "${details[@]}"; do _sshgo_ui 1 text "$detail"; done
   _sshgo_ui 1 blank
-  if [[ "$topic" == setup || "$topic" == screen ]]; then
+  if [[ "$topic" == setup || "$topic" == screen || "$topic" == session ]]; then
     _sshgo_ui 1 section 'ACTIONS'
     if [[ "$topic" == setup ]]; then
       _sshgo_ui 1 command 'remote-root [DIR]' 'Show or save the default tool path'
@@ -188,6 +197,8 @@ _sshgo_command_help() {
   case "$topic" in
     tunnel|session|screen|setup|warpify|vscode-server|download|upload|speed)
       _sshgo_ui 1 command '--manual' 'Skip the keyring (before command)' ;;
+    forget)
+      _sshgo_ui 1 command '--yes' 'Delete without a confirmation prompt' ;;
   esac
   if [[ -n "$example" ]]; then
     _sshgo_ui 1 blank
@@ -201,59 +212,244 @@ _sshgo_command_help() {
   _sshgo_ui 1 blank
 }
 
+_sshgo_libdir() {
+  local libdir="${SSHGO_LIBDIR-}"
+  if [[ -z "$libdir" ]]; then
+    local source_file="${(%):-%x}"
+    libdir="${source_file:A:h}"
+  fi
+  printf '%s\n' "$libdir"
+}
+
+_sshgo_config_home() {
+  local config_home="${XDG_CONFIG_HOME-}"
+  [[ "$config_home" == /* ]] || config_home="$HOME/.config"
+  printf '%s/sshgo\n' "$config_home"
+}
+
+_sshgo_ssh_bin() {
+  printf '%s\n' "${SSHGO_SSH_BIN:-/usr/bin/ssh}"
+}
+
+_sshgo_load_aliases() {
+  alias_status=0
+  alias_error=''
+  hosts=()
+  if ! command -v python3 >/dev/null 2>&1; then
+    alias_status=2
+    alias_error='Python 3 is required to read SSH configuration'
+    return
+  fi
+  local helper errfile output rc
+  helper="$(_sshgo_libdir)/sshgo-hosts.py"
+  errfile=$(command mktemp) || {
+    alias_status=2
+    alias_error='could not create a temporary file'
+    return
+  }
+  output=$(command python3 -I "$helper" aliases 2>"$errfile")
+  rc=$?
+  alias_error=$(<"$errfile")
+  command rm -f -- "$errfile"
+  alias_error="${alias_error%%$'\n'*}"
+  # (@f) turns an empty command substitution into one empty field.
+  if [[ -n "$output" ]]; then
+    hosts=("${(@f)output}")
+    hosts=("${hosts[@]:#}")
+  fi
+  alias_status=$rc
+}
+
+_sshgo_alias_failure() {
+  local reason="${alias_error:-unreadable file}"
+  case "$alias_status" in
+    3)
+      printf '%s\n' 'No SSH config at ~/.ssh/config.' 'Add a Host entry, then run sshgo.' >&2
+      return 1 ;;
+    0)
+      printf '%s\n' 'No explicit host aliases to list.' \
+        'Wildcard Host lines and Include files that add no alias are not servers.' >&2
+      return 1 ;;
+    *)
+      printf '%s\n' "Could not read SSH configuration: ${reason}." \
+        'Host aliases were not listed. This is not an empty server list.' >&2
+      return 2 ;;
+  esac
+}
+
+_sshgo_recent_path() {
+  printf '%s/recent\n' "$(_sshgo_config_home)"
+}
+
+_sshgo_recent() {
+  # `path` is tied to PATH in zsh. A local with that name would hide mkdir.
+  local recent_file="$(_sshgo_recent_path)" line
+  if [[ -L "$recent_file" || -L "${recent_file:h}" ]]; then
+    printf '%s\n' "Refusing to use a symlink for recent hosts: $recent_file" >&2
+    return 1
+  fi
+  [[ -f "$recent_file" ]] || return 0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && printf '%s\n' "$line"
+  done < "$recent_file"
+}
+
+_sshgo_remember() {
+  # `path` is tied to PATH in zsh. A local with that name would hide mkdir.
+  local target="$1" recent_file line found=0
+  local -a kept
+  for line in "${hosts[@]}"; do
+    [[ "$line" == "$target" ]] && found=1
+  done
+  (( found )) || return 0
+  recent_file="$(_sshgo_recent_path)"
+  if [[ -L "$recent_file" || -L "${recent_file:h}" ]]; then
+    printf '%s\n' "Refusing to use a symlink for recent hosts: $recent_file" >&2
+    return 1
+  fi
+  kept=("$target")
+  if [[ -f "$recent_file" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" && "$line" != "$target" ]] && kept+=("$line")
+    done < "$recent_file"
+  fi
+  (( ${#kept[@]} <= 8 )) || kept=("${kept[@]:0:8}")
+  umask 077
+  command mkdir -p -- "${recent_file:h}" || return 1
+  local temporary
+  temporary=$(command mktemp "${recent_file:h}/.recent.XXXXXXXX") || return 1
+  {
+    local item
+    for item in "${kept[@]}"; do printf '%s\n' "$item"; done
+  } > "$temporary" && command mv -f -- "$temporary" "$recent_file" && command chmod 600 "$recent_file"
+  local rc=$?
+  command rm -f -- "$temporary" 2>/dev/null
+  return $rc
+}
+
+_sshgo_screen_order() {
+  display=()
+  local -A used
+  local recent_line host
+  local -a recent_lines
+  recent_lines=("${(@f)$(_sshgo_recent 2>/dev/null)}")
+  for recent_line in "${recent_lines[@]}"; do
+    [[ -n "$recent_line" ]] || continue
+    for host in "${hosts[@]}"; do
+      if [[ "$host" == "$recent_line" && -z "${used[$host]}" ]]; then
+        display+=("$host")
+        used[$host]=1
+      fi
+    done
+  done
+  for host in "${hosts[@]}"; do
+    [[ -n "${used[$host]}" ]] || display+=("$host")
+  done
+}
+
 _sshgo_hosts() {
-  local fd="$1"
-  shift
-  local host details endpoint i=1
+  local fd="$1" mark="$2"
+  shift 2
+  local host endpoint user hostname port prefix i=1
+  local -A seen_user seen_host seen_port
+  local helper table row alias
+  helper="$(_sshgo_libdir)/sshgo-hosts.py"
+  if command -v python3 >/dev/null 2>&1 && [[ -r "$helper" ]]; then
+    table=$(command python3 -I "$helper" endpoints 2>/dev/null) || table=''
+    while IFS=$'\t' read -r alias user hostname port; do
+      [[ -n "$alias" ]] || continue
+      seen_user[$alias]=$user
+      seen_host[$alias]=$hostname
+      seen_port[$alias]=$port
+    done <<< "$table"
+  fi
+  local -A recent_set
+  if (( mark )); then
+    local recent_line
+    local -a recent_lines
+    recent_lines=("${(@f)$(_sshgo_recent 2>/dev/null)}")
+    for recent_line in "${recent_lines[@]}"; do
+      [[ -n "$recent_line" ]] && recent_set[$recent_line]=1
+    done
+  fi
   _sshgo_ui "$fd" header "$# saved connections"
   for host in "$@"; do
-    # SSH resolves the actual endpoint, including defaults and Include files.
-    details=$(command /usr/bin/ssh -G "$host" 2>/dev/null)
-    endpoint=$(printf '%s\n' "$details" | awk '
-      $1 == "user" { user = $2 }
-      $1 == "hostname" { host = $2 }
-      $1 == "port" { port = $2 }
-      END { if (user != "" && host != "") {
-        printf "%s@%s", user, host
-        if (port != "" && port != "22") printf "  ·  port %s", port
-      } }
-    ')
-    _sshgo_ui "$fd" host "$i" "$host" "${endpoint:-Configuration unavailable}"
+    user="${seen_user[$host]-}"
+    hostname="${seen_host[$host]-}"
+    port="${seen_port[$host]-}"
+    if [[ -n "$user" && -n "$hostname" ]]; then
+      endpoint="${user}@${hostname}"
+      if [[ -n "$port" && "$port" != 22 ]]; then
+        endpoint+="  ·  port $port"
+      fi
+    else
+      endpoint='Configuration unavailable'
+    fi
+    prefix=''
+    if (( mark )) && [[ -n "${recent_set[$host]-}" ]]; then
+      prefix='recent · '
+    fi
+    _sshgo_ui "$fd" host "$i" "$host" "${prefix}${endpoint}"
     (( i += 1 ))
   done
 }
 
 _sshgo_doctor() {
-  local target="$1" endpoint="$2" config="$3" diagnostic proxy
-  local -i rc
+  local target="$1" endpoint="$2" config="$3" diagnostic proxyjump proxycommand
+  local -i rc=1
+  local ssh_bin helper
   _sshgo_ui 1 header 'SSH connection check'
   _sshgo_ui 1 field 'Host' "$target"
   _sshgo_ui 1 field 'Endpoint' "$endpoint"
   _sshgo_ui 1 success 'OpenSSH resolved the configuration.'
 
-  proxy=$(printf '%s\n' "$config" | awk '
-    ($1 == "proxyjump" || $1 == "proxycommand") && tolower($2) != "none" { print $1; exit }
-  ')
-  if [[ -n "$proxy" ]]; then
-    _sshgo_ui 2 error "Connection probe skipped because $target uses $proxy."
-    _sshgo_ui 2 hint "Check the jump host separately, or run sshgo --manual ${(q)target} to test interactively."
+  proxyjump=$(_sshgo_config_value "$config" proxyjump)
+  proxycommand=$(_sshgo_config_value "$config" proxycommand)
+  if [[ -n "$proxycommand" && "${proxycommand:l}" != none ]]; then
+    printf '%s\n' "Connection probe skipped because $target uses ProxyCommand." \
+      'A ProxyCommand performs its own authentication and host trust, so sshgo does not run it.' >&2
     return 1
   fi
 
-  # Exercise a fresh direct connection without prompting or modifying trust.
-  if diagnostic=$(LC_ALL=C command /usr/bin/ssh -n -T \
-      -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 \
-      -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UpdateHostKeys=no \
-      -o NoHostAuthenticationForLocalhost=no \
-      -o ControlPath=none -o ProxyCommand=none -o ClearAllForwardings=yes \
-      -o ForkAfterAuthentication=no -o PermitLocalCommand=no -o AddKeysToAgent=no \
-      -o ForwardAgent=no -o ForwardX11=no -o Tunnel=no \
-      -o RemoteCommand=none -o SessionType=default -o LogLevel=ERROR \
-      "$target" true 2>&1 >/dev/null); then
-    _sshgo_ui 1 success 'Connected, verified the host key, and authenticated without a password prompt.'
-    return 0
-  else
+  ssh_bin=$(_sshgo_ssh_bin)
+  helper="$(_sshgo_libdir)/sshgo-hosts.py"
+  if [[ -n "$proxyjump" && "${proxyjump:l}" != none ]]; then
+    local hostname port
+    hostname=$(_sshgo_config_value "$config" hostname)
+    port=$(_sshgo_config_value "$config" port)
+    diagnostic=$(command python3 -I "$helper" probe-jump \
+      --target "$target" --hostname "$hostname" --port "$port" --jump "$proxyjump" \
+      2>&1 >/dev/null)
     rc=$?
+    if (( rc == 124 )); then
+      printf '%s\n' 'The SSH probe timed out (20s) through ProxyJump.' >&2
+      return 1
+    fi
+    if (( rc == 3 )); then
+      printf '%s\n' "Connection probe skipped because $target uses ProxyCommand." \
+        'A ProxyCommand performs its own authentication and host trust, so sshgo does not run it.' >&2
+      return 1
+    fi
+    if (( rc == 0 )); then
+      _sshgo_ui 1 success 'Connected, verified the host key, and authenticated without a password prompt.'
+      return 0
+    fi
+  else
+    # Direct probe options stay the 1.0.5 list. Jump children do not inherit them.
+    if diagnostic=$(LC_ALL=C command "$ssh_bin" -n -T \
+        -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 \
+        -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UpdateHostKeys=no \
+        -o NoHostAuthenticationForLocalhost=no \
+        -o ControlPath=none -o ProxyCommand=none -o ClearAllForwardings=yes \
+        -o ForkAfterAuthentication=no -o PermitLocalCommand=no -o AddKeysToAgent=no \
+        -o ForwardAgent=no -o ForwardX11=no -o Tunnel=no \
+        -o RemoteCommand=none -o SessionType=default -o LogLevel=ERROR \
+        "$target" true 2>&1 >/dev/null); then
+      _sshgo_ui 1 success 'Connected, verified the host key, and authenticated without a password prompt.'
+      return 0
+    else
+      rc=$?
+    fi
   fi
 
   case "${diagnostic:l}" in
@@ -274,7 +470,17 @@ _sshgo_doctor() {
       _sshgo_ui 2 hint 'Check your network, VPN or Tailscale and the server firewall.' ;;
     *'permission denied'*|*'too many authentication failures'*)
       _sshgo_ui 2 error 'SSH authentication failed in the non-interactive probe.'
-      _sshgo_ui 2 hint "Check your user and SSH key, or run sshgo --manual ${(q)target} to test a password." ;;
+      _sshgo_ui 2 hint "Check your user and SSH key, or run sshgo --manual ${(q)target} to test a password."
+      local account hostname port auth
+      account=$(_sshgo_config_value "$config" user)
+      hostname=$(_sshgo_config_value "$config" hostname)
+      port=$(_sshgo_config_value "$config" port)
+      auth="$(_sshgo_libdir)/sshgo-auth"
+      if [[ -n "$account" && -n "$hostname" && -n "$port" && -x "$auth" ]]; then
+        if command "$auth" --exists "$account" "$hostname" "$port" >/dev/null 2>&1; then
+          printf '%s\n' 'A saved sshgo password exists for this endpoint. This probe does not use it.' >&2
+        fi
+      fi ;;
     *)
       _sshgo_ui 2 error "The SSH probe did not complete (SSH exit $rc)."
       _sshgo_ui 2 hint "Run sshgo --manual ${(q)target} -v for more detail." ;;
@@ -490,7 +696,7 @@ case "$1" in
         }
       ') || exit $?
     elif tmux has-session -t "=$name" 2>/dev/null; then
-      printf 'sshgo: Session %s already exists. Use --screen resume %s.\n' "$name" "$name" >&2
+      printf 'sshgo: Session %s already exists. Use sshgo session %s resume %s.\n' "$name" "$3" "$name" >&2
       exit 1
     fi
     printf 'Starting session %s.\n' "$name" >&2
@@ -540,7 +746,157 @@ case "$1" in
 esac
 SH
   ) || return $?
-  printf 'sh -c %s sshgo-session %s %s\n' "${(qq)script}" "${(qq)1}" "${(qq)2}"
+  # $0=sshgo-session $1=action $2=name $3=host. Quote pieces outside one double-quoted scan.
+  local action="$1" name="$2" host="$3"
+  local qscript="${(qq)script}" qaction="${(qq)action}" qname="${(qq)name}" qhost="${(qq)host}"
+  local remote='shell=${SHELL:-/bin/sh}; case $shell in */bash|*/zsh|*/ksh) exec "$shell" -l -c '
+  remote+="$qscript"
+  remote+=' sshgo-session '
+  remote+="$qaction"
+  remote+=' '
+  remote+="$qname"
+  remote+=' '
+  remote+="$qhost"
+  remote+=$';; esac; if command -v bash >/dev/null 2>&1; then exec bash -l -c '
+  remote+="$qscript"
+  remote+=' sshgo-session '
+  remote+="$qaction"
+  remote+=' '
+  remote+="$qname"
+  remote+=' '
+  remote+="$qhost"
+  remote+='; fi; exec sh -c '
+  remote+="$qscript"
+  remote+=' sshgo-session '
+  remote+="$qaction"
+  remote+=' '
+  remote+="$qname"
+  remote+=' '
+  remote+="$qhost"
+  printf '%s\n' "$remote"
+}
+
+_sshgo_parse_session_args() {
+  local mode="$1" usage="$2"
+  shift 2
+  session_action=open
+  session_name=work
+  if [[ "${1-}" == (new|list|resume|detach) ]]; then
+    session_action="$1"
+    shift
+  fi
+  local unexpected='Unexpected arguments for the session.'
+  [[ "$mode" == screen ]] && unexpected='Unexpected arguments for --screen.'
+  if [[ "$session_action" == list ]]; then
+    if (( $# > 0 )); then
+      _sshgo_ui 2 error "$unexpected"
+      _sshgo_ui 2 hint "Usage: $usage"
+      return 2
+    fi
+    session_name=''
+    return 0
+  fi
+  if (( $# > 1 )); then
+    _sshgo_ui 2 error "$unexpected"
+    _sshgo_ui 2 hint "Usage: $usage"
+    return 2
+  fi
+  if [[ "$session_action" == new ]] && (( $# == 0 )); then
+    session_name=''
+    return 0
+  fi
+  (( $# == 1 )) && session_name="$1"
+  if [[ -z "$session_name" || "$session_name" == -* || "$session_name" == *[^A-Za-z0-9_-]* ]]; then
+    _sshgo_ui 2 error 'Use letters, numbers, hyphens or underscores. Start with a letter, number or underscore.'
+    _sshgo_ui 2 hint "Usage: $usage"
+    return 2
+  fi
+}
+
+_sshgo_valid_forward_host() {
+  command python3 -I "$(_sshgo_libdir)/sshgo-hosts.py" forward-host "$1"
+}
+
+_sshgo_check_upload_dir() {
+  local target="$1" directory="$2" use_keyring="$3"
+  local auth transport script remote errfile output err rc expected
+  auth="$(_sshgo_libdir)/sshgo-auth"
+  transport=/usr/bin/ssh
+  if (( use_keyring )) && [[ -x "$auth" ]] && command -v python3 >/dev/null 2>&1; then
+    transport="$auth"
+  fi
+  script=$'import os, sys\npath = sys.argv[1]\nif os.path.islink(path):\n    sys.exit("sshgo: upload directory cannot be a symlink: " + path)\nif not os.path.isdir(path):\n    sys.exit("sshgo: upload directory is not a directory: " + path)\nif not os.access(path, os.W_OK | os.X_OK):\n    sys.exit("sshgo: upload directory is not writable: " + path)\nsys.stdout.write("sshgo-dir-ok\\t" + path + "\\n")\n'
+  remote="python3 -c ${(qq)script} ${(qq)directory}"
+  errfile=$(command mktemp) || return 1
+  output=$(command "$transport" -T \
+    -o RemoteCommand=none -o SessionType=default -o StdinNull=no \
+    -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ForkAfterAuthentication=no \
+    -- "$target" "$remote" 2>"$errfile")
+  rc=$?
+  err=$(<"$errfile")
+  command rm -f -- "$errfile"
+  expected=$'sshgo-dir-ok\t'"$directory"
+  if (( rc == 0 )) && [[ "$output" == "$expected" ]]; then
+    return 0
+  fi
+  if [[ "$err" == 'sshgo: upload directory '* ]]; then
+    printf '%s\n' "${err%%$'\n'*}" >&2
+    return 1
+  fi
+  printf '%s\n' "sshgo: could not check the upload directory on $target (SSH exit $rc). The saved path was not changed." >&2
+  (( rc == 0 )) && return 1
+  return "$rc"
+}
+
+_sshgo_forget() {
+  local target="$1" confirm="$2" config account hostname port answer auth rc
+  config=$(command "$(_sshgo_ssh_bin)" -G -o LogLevel=ERROR -- "$target" 2>/dev/null) || {
+    _sshgo_ui 2 error "Could not resolve the SSH configuration for $target."
+    return 2
+  }
+  account=$(_sshgo_config_value "$config" user)
+  hostname=$(_sshgo_config_value "$config" hostname)
+  port=$(_sshgo_config_value "$config" port)
+  if [[ -z "$account" || -z "$hostname" || -z "$port" ]]; then
+    _sshgo_ui 2 error "Could not resolve the SSH configuration for $target."
+    return 2
+  fi
+  if (( ! confirm )); then
+    if [[ ! -t 0 ]]; then
+      printf '%s\n' 'Refusing to delete a keyring item without a terminal. Pass --yes.' >&2
+      return 2
+    fi
+    {
+      printf '%s\n' "Delete the saved sshgo password for $target (${account}@${hostname}:${port})? [y/N]" \
+        'This item is stored for the endpoint. Aliases with the same user, host and port share it.'
+      IFS= read -r answer
+    } </dev/tty || {
+      printf '%s\n' 'Refusing to delete a keyring item without a terminal. Pass --yes.' >&2
+      return 2
+    }
+    case "${answer:l}" in
+      y|yes) ;;
+      *)
+        printf '%s\n' 'Cancelled. The keyring item was not deleted.' >&2
+        return 2 ;;
+    esac
+  fi
+  auth="$(_sshgo_libdir)/sshgo-auth"
+  if [[ ! -x "$auth" ]]; then
+    printf '%s\n' 'sshgo: could not delete the keyring item.' >&2
+    return 1
+  fi
+  command "$auth" --forget "$account" "$hostname" "$port" >/dev/null 2>&1
+  rc=$?
+  case "$rc" in
+    0)
+      printf '%s\n' "Removed the sshgo password for $target (${account}@${hostname}:${port})." ;;
+    4)
+      printf '%s\n' "No sshgo password stored for $target (${account}@${hostname}:${port})." ;;
+    *)
+      printf '%s\n' 'sshgo: could not delete the keyring item.' >&2
+      return 1 ;;
+  esac
 }
 
 # Compatibility path for hosts without a streaming endpoint.
@@ -586,8 +942,10 @@ sshgo() {
   local root_usage='sshgo setup HOST remote-root [REMOTE_ROOT]'
   local upload_dir_usage='sshgo setup HOST upload-dir [DIR|--clear]'
   local screen_usage=$'sshgo [--manual] HOST --screen [NAME]\n       sshgo [--manual] HOST --screen <new|resume|detach> [NAME]\n       sshgo [--manual] HOST --screen list'
-  local -i use_keyring=1 min_args=1 max_args=1
-  local -a hosts transfer_options
+  local -i use_keyring=1 min_args=1 max_args=1 forget_yes=0
+  local -a hosts transfer_options display
+  local alias_error='' session_action=open session_name=work
+  local -i alias_status=0
   if [[ "${1-}" == --manual ]]; then
     use_keyring=0
     shift
@@ -607,12 +965,16 @@ sshgo() {
     import) mode=import; usage='sshgo import FILE.yaml' ;;
     tunnel)
       mode=tunnel
-      usage='sshgo [--manual] tunnel HOST REMOTE_PORT [LOCAL_PORT]'
-      min_args=2 max_args=3 ;;
+      usage='sshgo [--manual] tunnel HOST REMOTE_PORT [LOCAL_PORT] [REMOTE_HOST]'
+      min_args=2 max_args=4 ;;
     session)
       mode=session
-      usage='sshgo [--manual] session HOST [NAME]'
-      max_args=2 ;;
+      usage=$'sshgo [--manual] session HOST [NAME]\n       sshgo [--manual] session HOST <new|resume|detach> [NAME]\n       sshgo [--manual] session HOST list'
+      max_args=3 ;;
+    forget)
+      mode=forget
+      usage='sshgo forget HOST [--yes]'
+      min_args=1 max_args=2 ;;
     --screen) mode=screen; usage="$screen_usage"; min_args=0; max_args=0 ;;
     setup)
       mode=setup
@@ -667,9 +1029,30 @@ sshgo() {
           return 0 ;;
       esac
     fi
-    if [[ "$mode" == screen && $# == 3 && "$2" == (new|list|resume|detach) && "$3" == (-h|--help) ]]; then
-      _sshgo_command_help screen "$usage"
+    if [[ "$mode" == (screen|session) && $# == 3 && "$2" == (new|list|resume|detach) && "$3" == (-h|--help) ]]; then
+      _sshgo_command_help "$mode" "$usage"
       return 0
+    fi
+    if [[ "$mode" == forget ]]; then
+      local -a forget_hosts
+      local forget_arg
+      forget_yes=0
+      for forget_arg in "$@"; do
+        case "$forget_arg" in
+          --yes) (( forget_yes++ )) ;;
+          -*)
+            _sshgo_ui 2 error 'Invalid arguments.'
+            _sshgo_ui 2 hint "Usage: $usage"
+            return 2 ;;
+          *) forget_hosts+=("$forget_arg") ;;
+        esac
+      done
+      if (( forget_yes > 1 || ${#forget_hosts[@]} != 1 )); then
+        _sshgo_ui 2 error 'Invalid arguments.'
+        _sshgo_ui 2 hint "Usage: $usage"
+        return 2
+      fi
+      set -- "${forget_hosts[@]}"
     fi
     if (( $# < min_args || ( max_args >= 0 && $# > max_args ) )) ||
        { (( min_args > 0 )) && [[ -z "${1-}" || "$1" == -* ]]; }; then
@@ -705,12 +1088,13 @@ sshgo() {
       _sshgo_ui 1 command 'sshgo --list' 'Show saved connections'
       _sshgo_ui 1 command 'sshgo show HOST' 'Show SSH settings and default directories'
       _sshgo_ui 1 command 'sshgo doctor HOST' 'Diagnose an SSH connection'
-      _sshgo_ui 1 command 'sshgo session HOST [NAME]' 'Open or resume a tmux session'
-      _sshgo_ui 1 command 'sshgo HOST --screen [NAME]' 'Open or manage a tmux session'
+      _sshgo_ui 1 command 'sshgo session HOST [ACTION] [NAME]' 'Open, list, or resume a tmux session'
+      _sshgo_ui 1 command 'sshgo HOST --screen [ACTION] [NAME]' 'Open or manage a tmux session'
+      _sshgo_ui 1 command 'sshgo forget HOST' 'Delete the saved password for an endpoint'
       _sshgo_ui 1 command 'sshgo --manual HOST' 'Connect without using the keyring'
       _sshgo_ui 1 blank
       _sshgo_ui 1 section 'PORT FORWARDING'
-      _sshgo_ui 1 command 'sshgo tunnel HOST REMOTE [LOCAL]' 'Forward a remote port to this machine'
+      _sshgo_ui 1 command 'sshgo tunnel HOST REMOTE [LOCAL] [RHOST]' 'Forward a remote port to this machine'
       _sshgo_ui 1 blank
       _sshgo_ui 1 section 'REMOTE TOOLS'
       _sshgo_ui 1 command 'sshgo setup HOST remote-root [DIR]' 'Show or save the default tool path'
@@ -739,7 +1123,7 @@ sshgo() {
       _sshgo_ui 1 command 'sshgo --speed example 100' 'Test with 100 MiB'
       _sshgo_ui 1 blank
       _sshgo_ui 1 hint 'Command help: sshgo COMMAND --help'
-      _sshgo_ui 1 hint 'Session help: sshgo --screen --help'
+      _sshgo_ui 1 hint 'Session actions: list, new, resume, detach. Help: sshgo session --help'
       _sshgo_ui 1 hint 'Connection options: sshgo HOST [ssh arguments...]'
       _sshgo_ui 1 hint 'Servers: ~/.ssh/config  ·  Colour: respects NO_COLOR'
       _sshgo_ui 1 blank
@@ -757,35 +1141,30 @@ sshgo() {
   esac
   target="${1-}"
   (( $# > 0 )) && shift
-  hosts=()
-  if [[ -r "$HOME/.ssh/config" ]]; then
-    hosts=("${(@f)$(awk '
-      tolower($1) == "host" {
-        for (i = 2; i <= NF; i++) {
-          if ($i ~ /^#/) break
-          if ($i !~ /[*?!]/ && !seen[$i]++) print $i
-        }
-      }
-    ' "$HOME/.ssh/config")}")
+  _sshgo_load_aliases
+  local -i aliases_required=0
+  if [[ "$mode" == list ]] || (( pick_host )) || [[ "${target-}" == <-> ]]; then
+    aliases_required=1
+  fi
+  if (( aliases_required && (alias_status != 0 || ${#hosts[@]} == 0) )); then
+    _sshgo_alias_failure
+    return $?
   fi
   if [[ "$mode" == list ]]; then
     if [[ -t 1 ]]; then
-      _sshgo_hosts 1 "${hosts[@]}"
+      _sshgo_hosts 1 1 "${hosts[@]}"
       _sshgo_ui 1 blank
       _sshgo_ui 1 hint 'Connect: sshgo HOST  ·  Test speed: sshgo --speed HOST'
       _sshgo_ui 1 blank
     else
-      for host in "${hosts[@]}"; do printf '%s\n' "$host"; done
+      local listed
+      for listed in "${hosts[@]}"; do printf '%s\n' "$listed"; done
     fi
     return 0
   fi
   if (( pick_host )); then
-    if (( ${#hosts[@]} == 0 )); then
-      _sshgo_ui 2 error 'No servers configured.'
-      _sshgo_ui 2 hint 'Add a Host entry to ~/.ssh/config, then run sshgo.'
-      return 1
-    fi
-    _sshgo_hosts 2 "${hosts[@]}"
+    _sshgo_screen_order
+    _sshgo_hosts 2 1 "${display[@]}"
     _sshgo_ui 2 prompt 'Select a number or host · q to cancel'
     IFS= read -r choice || return 1
     case "$choice" in q|Q|'') return 0 ;; esac
@@ -796,13 +1175,19 @@ sshgo() {
       _sshgo_ui 2 error 'Invalid server number.'
       return 2
     fi
+    local -a index_hosts
+    if (( pick_host )); then
+      index_hosts=("${display[@]}")
+    else
+      index_hosts=("${hosts[@]}")
+    fi
     local index=$(( 10#$target ))
-    if (( index < 1 || index > ${#hosts[@]} )); then
-      _sshgo_ui 2 error "Choose a server number from 1 to ${#hosts[@]}."
+    if (( index < 1 || index > ${#index_hosts[@]} )); then
+      _sshgo_ui 2 error "Choose a server number from 1 to ${#index_hosts[@]}."
       _sshgo_ui 2 hint 'Use sshgo --list to see your connections.'
       return 2
     fi
-    target="${hosts[index]}"
+    target="${index_hosts[index]}"
   fi
   case "$target" in
     -*)
@@ -818,7 +1203,16 @@ sshgo() {
           saved_directory=$(_sshgo_remote_directory "$target" "$1") || return $?
           printf '%s\n' "${saved_directory:-Not set}"
           return 0 ;;
-        2) _sshgo_remote_directory "$target" "$1" "$2"; return $? ;;
+        2)
+          if ! _sshgo_valid_remote_dir "$2"; then
+            _sshgo_remote_directory "$target" "$1" "$2"
+            return $?
+          fi
+          if [[ "$1" == upload-dir ]]; then
+            _sshgo_check_upload_dir "$target" "$2" "$use_keyring" || return $?
+          fi
+          _sshgo_remote_directory "$target" "$1" "$2"
+          return $? ;;
         *)
           _sshgo_ui 2 error 'Provide at most one directory argument.'
           if [[ "$1" == remote-root ]]; then
@@ -855,7 +1249,7 @@ sshgo() {
     return $?
   fi
   if [[ "$mode" == tunnel ]]; then
-    local remote_port="$1" local_port="${2-$1}"
+    local remote_port="$1" local_port="${2-$1}" remote_host="${3-127.0.0.1}"
     if [[ "$remote_port" != <-> || "$local_port" != <-> ]] ||
        (( ${#remote_port} > 5 || ${#local_port} > 5 )); then
       _sshgo_ui 2 error 'Ports must be whole numbers from 1 to 65535.'
@@ -869,36 +1263,99 @@ sshgo() {
       _sshgo_ui 2 hint "Usage: $usage"
       return 2
     fi
-    _sshgo_ui 2 header 'SSH tunnel'
-    _sshgo_ui 2 field 'Local' "127.0.0.1:$local_port"
-    _sshgo_ui 2 field 'Remote' "$target · 127.0.0.1:$remote_port"
-    _sshgo_ui 2 hint "For a web service, open http://127.0.0.1:$local_port after SSH connects."
-    _sshgo_ui 2 hint 'Press Ctrl+C to stop the tunnel.'
-    set -- -N -T -o ExitOnForwardFailure=yes -o ClearAllForwardings=no \
-      -o ForkAfterAuthentication=no \
-      -o ControlPath=none -o RemoteCommand=none -o PermitLocalCommand=no \
-      -L "127.0.0.1:$local_port:127.0.0.1:$remote_port"
-  fi
-  if [[ "$mode" == (session|screen) ]]; then
-    local session_action=open
-    if [[ "$mode" == screen ]]; then
-      case "${1-}" in
-        new|list|resume|detach) session_action="$1"; shift ;;
-      esac
-      if (( $# > 1 )) || { [[ "$session_action" == list ]] && (( $# > 0 )); }; then
-        _sshgo_ui 2 error 'Unexpected arguments for --screen.'
-        _sshgo_ui 2 hint "Usage: $usage"
-        return 2
-      fi
-    fi
-    local session_name="${1-work}"
-    if [[ "$session_action" == new ]] && (( $# == 0 )); then
-      session_name=''
-    elif [[ -z "$session_name" || "$session_name" == -* || "$session_name" == *[^a-zA-Z0-9_-]* ]]; then
-      _sshgo_ui 2 error 'Use letters, numbers, hyphens or underscores. Start with a letter, number or underscore.'
-      _sshgo_ui 2 hint "Usage: $usage"
+    if ! _sshgo_valid_forward_host "$remote_host"; then
+      printf '%s\n' 'The remote host must be a hostname, an IPv4 address, or a bracketed IPv6 address.' >&2
       return 2
     fi
+    _sshgo_ui 2 header 'SSH tunnel'
+    _sshgo_ui 2 field 'Local' "127.0.0.1:$local_port"
+    _sshgo_ui 2 field 'Remote' "$target · ${remote_host}:$remote_port"
+    _sshgo_ui 2 hint 'Waiting for the forward. This command stays in the foreground.'
+    _sshgo_ui 2 hint 'Press Ctrl+C to stop the tunnel.'
+    local tunnel_bin=/usr/bin/ssh tunnel_auth="$(_sshgo_libdir)/sshgo-auth"
+    if (( use_keyring )) && [[ -x "$tunnel_auth" ]] && command -v python3 >/dev/null 2>&1; then
+      tunnel_bin="$tunnel_auth"
+    elif [[ -n "${SSHGO_SSH_BIN-}" ]]; then
+      tunnel_bin="$SSHGO_SSH_BIN"
+    fi
+    local tunnel_seconds="${SSHGO_TUNNEL_PROBE_SECONDS:-5}"
+    local tunnel_child tunnel_probe tunnel_state tunnel_rc
+    local -i tunnel_stop=0
+    command "$tunnel_bin" -N -T \
+      -o ExitOnForwardFailure=yes -o ClearAllForwardings=no \
+      -o ForkAfterAuthentication=no \
+      -o ControlPath=none -o RemoteCommand=none -o PermitLocalCommand=no \
+      -L "127.0.0.1:${local_port}:${remote_host}:${remote_port}" \
+      -- "$target" &
+    tunnel_child=$!
+    trap 'tunnel_stop=1; kill "$tunnel_child" ${tunnel_probe-} 2>/dev/null' INT
+    command python3 -c '
+import socket, sys, time
+port = int(sys.argv[1])
+limit = float(sys.argv[2])
+deadline = time.monotonic() + limit
+while time.monotonic() < deadline:
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), 0.2)
+    except OSError:
+        time.sleep(0.1)
+        continue
+    sock.close()
+    print("open")
+    raise SystemExit
+print("pending")
+' "$local_port" "$tunnel_seconds" >/dev/null &
+    tunnel_probe=$!
+    while kill -0 "$tunnel_probe" 2>/dev/null; do
+      if (( tunnel_stop )) || ! kill -0 "$tunnel_child" 2>/dev/null; then
+        kill "$tunnel_probe" 2>/dev/null
+        break
+      fi
+      sleep 0.05
+    done
+    wait "$tunnel_probe" 2>/dev/null
+    if (( tunnel_stop )); then
+      wait "$tunnel_child" 2>/dev/null
+      trap - INT
+      return 130
+    fi
+    if ! kill -0 "$tunnel_child" 2>/dev/null; then
+      wait "$tunnel_child"
+      tunnel_rc=$?
+      trap - INT
+      return "$tunnel_rc"
+    fi
+    if command python3 -c '
+import socket, sys
+try:
+    sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.2)
+except OSError:
+    raise SystemExit(1)
+sock.close()
+' "$local_port"; then
+      sleep 0.2
+      if kill -0 "$tunnel_child" 2>/dev/null; then
+        printf '%s\n' "127.0.0.1:${local_port} -> ${remote_host}:${remote_port} is open" >&2
+      else
+        wait "$tunnel_child"
+        tunnel_rc=$?
+        trap - INT
+        return "$tunnel_rc"
+      fi
+    else
+      printf '%s\n' "sshgo: tunnel process is running, but 127.0.0.1:${local_port} is not accepting connections yet." >&2
+    fi
+    wait "$tunnel_child"
+    tunnel_rc=$?
+    trap - INT
+    if (( tunnel_stop )); then
+      return 130
+    fi
+    return "$tunnel_rc"
+  fi
+  if [[ "$mode" == (session|screen) ]]; then
+    _sshgo_parse_session_args "$mode" "$usage" "$@" || return $?
+    shift $#
     local -a session_options
     if [[ "$session_action" == (open|new|resume) ]]; then
       if [[ ! -t 0 || ! -t 1 ]]; then
@@ -915,7 +1372,7 @@ sshgo() {
       session_options=(-T -n -o ClearAllForwardings=yes)
     fi
     local session_command
-    session_command=$(_sshgo_session_command "$session_action" "$session_name") || return $?
+    session_command=$(_sshgo_session_command "$session_action" "$session_name" "$target") || return $?
     set -- "${session_options[@]}" -o RemoteCommand=none -o SessionType=default \
       -o ForkAfterAuthentication=no "$session_command"
   fi
@@ -972,10 +1429,14 @@ sshgo() {
     return 0
   fi
   if [[ "$mode" == show || "$mode" == doctor ]]; then
-    ssh_config=$(command /usr/bin/ssh -G -o LogLevel=ERROR "$target") || {
+    ssh_config=$(command "$(_sshgo_ssh_bin)" -G -o LogLevel=ERROR -- "$target" 2>/dev/null) || {
       _sshgo_ui 2 error "Could not resolve the SSH configuration for $target."
       return 2
     }
+  fi
+  if [[ "$mode" == forget ]]; then
+    _sshgo_forget "$target" "$forget_yes"
+    return $?
   fi
   if [[ "$mode" == show ]]; then
     local show_root show_upload_dir
@@ -985,21 +1446,53 @@ sshgo() {
     _sshgo_ui 1 field 'Host' "$target"
     # Only print connection metadata. Arbitrary commands and environment
     # variables in ssh -G output can contain secrets.
-    local key value
+    local key value idpath cm='' cpersist='' cp='' pjump=''
+    local -a identities
     while IFS=' ' read -r key value; do
       case "$key" in
         hostname) _sshgo_ui 1 field 'Hostname' "$value" ;;
         user) _sshgo_ui 1 field 'User' "$value" ;;
         port) _sshgo_ui 1 field 'Port' "$value" ;;
-        controlmaster) _sshgo_ui 1 field 'ControlMaster' "$value" ;;
-        controlpersist) _sshgo_ui 1 field 'ControlPersist' "$value" ;;
-        controlpath) _sshgo_ui 1 field 'ControlPath' "$value" ;;
-        proxyjump) _sshgo_ui 1 field 'ProxyJump' "$value" ;;
-        identityfile) _sshgo_ui 1 field 'IdentityFile' "$value" ;;
+        controlmaster) cm="$value" ;;
+        controlpersist) cpersist="$value" ;;
+        controlpath) cp="$value" ;;
+        proxyjump)
+          [[ -n "$value" && "${value:l}" != none ]] && pjump="$value" ;;
+        identityfile)
+          idpath="$value"
+          if [[ "$idpath" == '~' ]]; then
+            idpath="$HOME"
+          elif [[ "$idpath" == '~/'* ]]; then
+            idpath="$HOME/${idpath#~/}"
+          fi
+          [[ -e "$idpath" && ! -d "$idpath" ]] && identities+=("$idpath") ;;
         identitiesonly) _sshgo_ui 1 field 'IdentitiesOnly' "$value" ;;
         stricthostkeychecking) _sshgo_ui 1 field 'HostKeyCheck' "$value" ;;
       esac
     done <<< "$ssh_config"
+    if (( ${#identities[@]} )); then
+      for idpath in "${identities[@]}"; do
+        _sshgo_ui 1 field 'IdentityFile' "$idpath"
+      done
+    else
+      _sshgo_ui 1 field 'IdentityFile' 'none on disk'
+    fi
+    local -i share_off=0
+    case "${cm:l}" in
+      no|false|'') share_off=1 ;;
+    esac
+    case "${cp:l}" in
+      ''|none) ;;
+      *) share_off=0 ;;
+    esac
+    if (( share_off )); then
+      _sshgo_ui 1 text 'Sharing off. See the README section "Reusing connections" to turn it on.'
+    else
+      _sshgo_ui 1 field 'ControlMaster' "$cm"
+      _sshgo_ui 1 field 'ControlPersist' "$cpersist"
+      _sshgo_ui 1 field 'ControlPath' "$cp"
+    fi
+    [[ -n "$pjump" ]] && _sshgo_ui 1 field 'ProxyJump' "$pjump"
     _sshgo_ui 1 field 'RemoteRoot' "${show_root:-Not set}"
     _sshgo_ui 1 field 'UploadDir' "${show_upload_dir:-Not set}"
     return 0
@@ -1027,7 +1520,7 @@ sshgo() {
       _sshgo_ui 2 hint "Usage: $usage"
       return 2
     fi
-    local local_path remote_path
+    local local_path remote_path upload_dest=''
     local -i rc=0
     if [[ "$mode" == download ]]; then
       remote_path="$1"
@@ -1040,12 +1533,14 @@ sshgo() {
       fi
       if (( $# == 2 )); then
         remote_path="$2"
+        upload_dest="$2"
       else
         remote_path=$(_sshgo_remote_directory "$target" upload-dir) || return $?
         if [[ -n "$remote_path" ]]; then
+          upload_dest="$remote_path"
           remote_path="${remote_path%/}/"
         else
-          remote_path=.
+          remote_path='~'
         fi
       fi
     fi
@@ -1056,7 +1551,7 @@ sshgo() {
       _sshgo_ui 2 field 'To' "$local_path"
     else
       _sshgo_ui 2 field 'From' "$local_path"
-      _sshgo_ui 2 field 'To' "$remote_path"
+      [[ -n "$upload_dest" ]] && _sshgo_ui 2 field 'To' "$upload_dest"
     fi
     _sshgo_ui 2 blank
     local transport=/usr/bin/ssh helper="${auth:h}/sshgo-transfer.py"
@@ -1074,7 +1569,7 @@ sshgo() {
         _sshgo_ui 2 error 'Transfer options require the SSHGo helper and Python 3.9+ on both ends.'
         return 1
       fi
-      _sshgo_ui 2 hint 'Using SFTP without SHA-256 verification or staged delivery.'
+      _sshgo_ui 2 hint 'Using SFTP without SHA-256 verification, staged delivery, or a progress total.'
       rc=0
       (( managed )) || auth=''
       _sshgo_sftp "$mode" "$target" "$local_path" "$remote_path" "$auth" || rc=$?
@@ -1089,9 +1584,14 @@ sshgo() {
   if [[ -t 0 && -t 1 && $# == 0 ]]; then
     _sshgo_ui 2 info "Connecting to $target"
   fi
+  local -i connect_rc=0
   if (( managed )); then
-    command "$auth" "$target" "$@"
+    command "$auth" "$target" "$@" || connect_rc=$?
   else
-    command /usr/bin/ssh "$target" "$@"
+    command /usr/bin/ssh "$target" "$@" || connect_rc=$?
   fi
+  if [[ "$mode" == connect && -t 0 && -t 1 && $# == 0 && connect_rc -eq 0 ]]; then
+    _sshgo_remember "$target" || true
+  fi
+  return "$connect_rc"
 }

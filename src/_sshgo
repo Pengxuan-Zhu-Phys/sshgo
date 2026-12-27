@@ -1,0 +1,112 @@
+#compdef sshgo
+# Host candidates are the piped alias list from `sshgo --list`.
+# That list already follows Include. Completion does not open a connection.
+
+_sshgo_alias_candidates() {
+  local output
+  local -a found
+  output=$(command sshgo --list 2>/dev/null) || return 0
+  [[ -n "$output" ]] || return 0
+  found=("${(@f)output}")
+  found=("${found[@]:#}")
+  (( ${#found} )) && compadd -- "${found[@]}"
+}
+
+local -i origin=2
+if [[ "${words[2]-}" == --manual ]]; then
+  origin=3
+fi
+
+if (( CURRENT == origin )); then
+  local -a heads
+  heads=(
+    show doctor tunnel session setup forget export import
+    --list --help --version --download --upload --speed --screen
+  )
+  if (( origin == 2 )); then
+    heads+=(--manual)
+  fi
+  compadd -- "${heads[@]}"
+  _sshgo_alias_candidates
+  return 0
+fi
+
+if (( CURRENT < origin )); then
+  return 0
+fi
+
+local head="${words[origin]-}"
+case "$head" in
+  show|doctor)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    fi
+    ;;
+  forget)
+    local -i seen_yes=0 seen_host=0 i
+    local word
+    for (( i = origin + 1; i < CURRENT; i++ )); do
+      word="${words[i]-}"
+      if [[ "$word" == --yes ]]; then
+        seen_yes=1
+      elif [[ -n "$word" ]]; then
+        seen_host=1
+      fi
+    done
+    (( seen_yes )) || compadd -- --yes
+    (( seen_host )) || _sshgo_alias_candidates
+    ;;
+  session)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    elif (( CURRENT == origin + 2 )); then
+      compadd -- list new resume detach
+    fi
+    ;;
+  setup)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    elif (( CURRENT == origin + 2 )); then
+      compadd -- remote-root upload-dir warpify vscode-server
+    elif (( CURRENT == origin + 3 || CURRENT == origin + 4 )); then
+      case "${words[origin + 2]-}" in
+        upload-dir) compadd -- --clear ;;
+        warpify|vscode-server) compadd -- --dry-run ;;
+      esac
+    fi
+    ;;
+  tunnel|--speed)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    fi
+    ;;
+  --download|--upload)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    else
+      compadd - '--archive' '--verify' '--atomic' '--'
+    fi
+    ;;
+  export|import)
+    if (( CURRENT == origin + 1 )); then
+      local -a files
+      files=( *(N) )
+      (( ${#files} )) && compadd -- "${files[@]}"
+    fi
+    ;;
+  --)
+    if (( CURRENT == origin + 1 )); then
+      _sshgo_alias_candidates
+    fi
+    ;;
+  --list|--help|--version|--manual|--screen)
+    ;;
+  *)
+    if [[ "${words[CURRENT - 1]-}" == --screen ]]; then
+      compadd -- list new resume detach
+    elif (( CURRENT == origin + 1 )); then
+      compadd -- --screen
+    fi
+    ;;
+esac
+return 0

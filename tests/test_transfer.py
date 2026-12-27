@@ -212,6 +212,7 @@ class Commands(unittest.TestCase):
         self.lib = self.root / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-transfer.py", self.lib / "sshgo-transfer.py")
+        shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
         auth = self.lib / "sshgo-auth"
         auth.write_text(
             "#!/usr/bin/env python3\n"
@@ -219,6 +220,7 @@ class Commands(unittest.TestCase):
             "assert sys.argv[-2] == 'sample'\n"
             "assert '-T' in sys.argv\n"
             "os.chdir(os.environ['TEST_REMOTE'])\n"
+            "os.environ['HOME'] = os.environ['TEST_REMOTE']\n"
             "if os.path.exists('simulate'):\n"
             "    exec(open('simulate').read())\n"
             "os.execvp('python3', shlex.split(sys.argv[-1]))\n")
@@ -295,7 +297,7 @@ class Commands(unittest.TestCase):
         dest = self.root / "old"
         dest.write_text("keep")
         for response in ("sys.exit(255)", "print('unexpected banner')",
-                         "print('sshgo-ready', flush=True); sys.stdin.buffer.read(); sys.exit(78)"):
+                         "print('sshgo-ready', flush=True); sys.stdin.buffer.read(1); sys.exit(78)"):
             (self.host / "simulate").write_text(response)
             self.run_cli("--download", "sample", "data", dest, rc=1)
             self.assertFalse((self.root / "fallback").exists())
@@ -344,6 +346,85 @@ class Commands(unittest.TestCase):
             help_text = self.run_cli(action, "--help").stdout
             for flag in ("--archive", "--verify", "--atomic"):
                 self.assertIn(flag, help_text)
+
+    def test_symlink_upload_fails_before_ssh(self):
+        marker = self.root / "ssh-started"
+        auth = self.lib / "sshgo-auth"
+        auth.write_text(auth.read_text().replace(
+            "import os, shlex, sys\n",
+            "import os, shlex, sys\n"
+            "open(os.environ['HOME'] + '/ssh-started', 'w').close()\n",
+        ))
+        folder = self.root / "tree"
+        folder.mkdir()
+        (folder / "file").write_text("ok")
+        (folder / "link").symlink_to(folder / "file")
+        result = self.run_cli("--upload", "sample", folder, "out", rc=1)
+        self.assertIn("Refusing to transfer a symbolic link", result.stderr)
+        self.assertNotIn("sshgo-ok", result.stderr)
+        self.assertNotIn("Using SFTP", result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "fallback").exists())
+        self.assertFalse((self.host / "out").exists())
+
+    def test_progress_stays_on_stderr_and_repeat_skips_matching_files(self):
+        folder = self.root / "tree"
+        folder.mkdir()
+        (folder / "same").write_text("same-bytes")
+        (folder / "change").write_text("one")
+        first = self.run_cli("--upload", "sample", folder, ".")
+        self.assertIn("SHA-256 verified", first.stderr)
+        self.assertIn("sent ", first.stderr)
+        self.assertNotIn("sshgo-ok", first.stderr)
+        self.assertNotIn("sent ", first.stdout)
+        saved = self.host / "tree" / "same"
+        self.assertEqual(saved.read_text(), "same-bytes")
+        self.assertNotIn(b"sshgo-ok", saved.read_bytes())
+        self.assertNotIn(b"sent ", saved.read_bytes())
+        stamp = saved.stat().st_mtime_ns
+        second = self.run_cli("--upload", "sample", folder, ".")
+        self.assertIn("unchanged, 0 B sent", second.stderr)
+        self.assertIn("SHA-256 verified", second.stderr)
+        self.assertNotIn("sshgo-ok", second.stderr)
+        self.assertEqual(saved.stat().st_mtime_ns, stamp)
+        (folder / "change").write_text("two")
+        third = self.run_cli("--upload", "sample", folder, ".")
+        self.assertIn("skipping 1 unchanged", third.stderr)
+        self.assertIn("SHA-256 verified", third.stderr)
+        self.assertEqual(saved.stat().st_mtime_ns, stamp)
+        self.assertEqual((self.host / "tree" / "change").read_text(), "two")
+
+    def test_veto_leaves_destination_unchanged(self):
+        folder = self.root / "tree"
+        folder.mkdir()
+        (folder / "file").write_text("new")
+        (folder / "other").write_text("also")
+        dest = self.host / "tree"
+        dest.mkdir()
+        (dest / "file").write_text("old")
+        (dest / "other").symlink_to(dest / "file")
+        blocked = self.run_cli("--upload", "sample", folder, ".", rc=1)
+        self.assertIn("Refusing to replace a symbolic link", blocked.stderr)
+        self.assertEqual((dest / "file").read_text(), "old")
+        self.assertTrue((dest / "other").is_symlink())
+        (dest / "other").unlink()
+        (dest / "file").unlink()
+        (dest / "file").mkdir()
+        (dest / "file" / "child").write_text("stay")
+        conflict = self.run_cli("--upload", "sample", folder, ".", rc=1)
+        self.assertIn("Destination type conflict", conflict.stderr)
+        self.assertEqual((dest / "file" / "child").read_text(), "stay")
+        shutil.rmtree(dest / "file")
+        (dest / "file").write_text("kept")
+        (dest / "file").chmod(0o400)
+        denied = self.run_cli("--upload", "sample", folder, ".", rc=1)
+        self.assertIn("not writable", denied.stderr)
+        self.assertEqual((dest / "file").read_text(), "kept")
+        (dest / "file").chmod(0o600)
+        atomic = self.run_cli("--upload", "sample", folder, ".", "--atomic", rc=1)
+        self.assertIn("Cannot atomically merge a nonempty directory", atomic.stderr)
+        self.assertEqual((dest / "file").read_text(), "kept")
+        self.assertFalse((self.root / "fallback").exists())
 
 
 if __name__ == "__main__":

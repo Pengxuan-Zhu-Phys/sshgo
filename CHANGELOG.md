@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6 — 2026-12-28
+- List explicit aliases from `Include` files. A piped `sshgo --list` stays in config order. Recent hosts reorder only the interactive picker, and shell completion uses that listing without opening SSH.
+- Skip unchanged files on a repeated directory transfer when the relative path, size, and SHA-256 match. Keep progress on stderr. Reject an upload that contains a symbolic link before SSH starts. Fall back to SFTP only when streaming is unavailable before any payload and `--archive`, `--verify`, and `--atomic` are not set.
+- Probe `ProxyJump` from `sshgo doctor` hop by hop without executing a user `ProxyCommand`, without updating host trust, and without using a saved password.
+- Add `list`, `new`, `resume`, and `detach` to `sshgo session`. `list` does not create a tmux session.
+- Add `sshgo forget HOST` to delete only that endpoint's saved password. Report a keyring failure instead of saying nothing was stored. Label a rejected saved password, and do not store keyboard-interactive input.
+- Accept an optional remote host on `sshgo tunnel` and print a ready line only after local loopback accepts a connection.
+- Check `upload-dir` on the remote before saving it, and leave the saved path unchanged when the check fails.
+- Omit identity files that are not on disk from `sshgo show`, and omit `ProxyJump none`.
+
 ## 1.0.5 — 2026-12-27
 - Automatically stream uploads and downloads over one SSH connection with adaptive compression, SHA-256 verification and staged delivery. Merge existing folders entry by entry. Fall back to SFTP if streaming support is unavailable before transfer.
 - Keep the usual upload and download syntax. Use `--archive` to force compression, `--verify` to require verification or `--atomic` to require a single rename. These options disable fallback.
