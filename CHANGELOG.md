@@ -1,21 +1,27 @@
 # Changelog
 
-## Unreleased
-- Save passwords after confirmed logins on OpenSSH clients that report the process ID without a binary name, including Ubuntu 24.04.
-- Check incremental transfers against the requested paths, sizes and types, including empty directories. Reject filename collisions before publishing. Skip unchanged read-only files and hash new files while sending.
-- Announce tunnels after OpenSSH binds the local port. Avoid probe connections and clean up the SSH child on interruption.
-- Resolve jump hosts and explicit ports consistently for login and diagnostics. Skip keyring access in `--manual doctor` and refresh dynamic host settings.
-- Handle quoted aliases, `Host =name`, home-relative identity files and upload directory symlinks with trailing slashes.
-
 ## 1.0.6 — 2026-12-28
-- List explicit aliases from `Include` files. A piped `sshgo --list` stays in config order. Recent hosts reorder only the interactive picker, and shell completion uses that listing without opening SSH.
-- Skip unchanged files on a repeated directory transfer when the relative path, size, and SHA-256 match. Keep progress on stderr. Reject an upload that contains a symbolic link before SSH starts. Fall back to SFTP only when streaming is unavailable before any payload and `--archive`, `--verify`, and `--atomic` are not set.
-- Probe `ProxyJump` from `sshgo doctor` hop by hop without executing a user `ProxyCommand`, without updating host trust, and without using a saved password.
-- Add `list`, `new`, `resume`, and `detach` to `sshgo session`. `list` does not create a tmux session.
-- Add `sshgo forget HOST` to delete only that endpoint's saved password. Report a keyring failure instead of saying nothing was stored. Label a rejected saved password, and do not store keyboard-interactive input.
-- Accept an optional remote host on `sshgo tunnel` and print a ready line only after local loopback accepts a connection.
-- Check `upload-dir` on the remote before saving it, and leave the saved path unchanged when the check fails.
-- Omit identity files that are not on disk from `sshgo show`, and omit `ProxyJump none`.
+
+### Authentication and jump hosts
+
+- Fix password saving after a successful login on Ubuntu 24.04 and other systems where OpenSSH logs the process ID without the binary name.
+- Add `sshgo forget HOST` to remove the password saved for a specific user, hostname and port. Report keyring errors separately from missing entries.
+- If a server rejects a saved password, explain why SSHGo is prompting again. Keep keyboard-interactive responses out of the keyring.
+- Resolve explicit ports and nested `ProxyJump` routes consistently for login and diagnostics. `sshgo doctor` checks each hop without using saved passwords, changing host trust or running a custom `ProxyCommand`. Use `sshgo --manual doctor HOST` to skip all keyring access.
+
+### File transfers
+
+- Skip unchanged files on repeated uploads and downloads when the relative path, size and SHA-256 match. Leave matching read-only files in place and hash new files as they stream. Send progress to stderr.
+- Verify the requested paths, types and sizes, including empty directories, before moving files into place. Reject names that collide on the destination filesystem.
+- Reject symlinks in local upload sources before connecting. Allow SFTP fallback only if streaming is unavailable before data transfer begins. The `--archive`, `--verify` and `--atomic` options each disable fallback.
+- Check that the remote `upload-dir` is writable before saving it. Reject symlinks even with a trailing slash and preserve the previous setting if validation fails.
+
+### Host selection, sessions and tunnels
+
+- List aliases from `Include` files and support quoted names and `Host =name`. Show recent hosts first in the interactive picker while keeping piped `sshgo --list` and `sshgo N` in config order. Add zsh completion without opening an SSH connection.
+- Refresh dynamic `Match` settings. Expand `~` in identity paths and omit missing identity files and `ProxyJump none` from `sshgo show`.
+- Add `list`, `new`, `resume` and `detach` to `sshgo session`. Listing sessions leaves tmux unchanged.
+- Allow an optional remote host in `sshgo tunnel`. Report readiness once OpenSSH binds the local port, without probing the remote service. Stop the SSH process on Ctrl+C.
 
 ## 1.0.5 — 2026-12-27
 - Automatically stream uploads and downloads over one SSH connection with adaptive compression, SHA-256 verification and staged delivery. Merge existing folders entry by entry. Fall back to SFTP if streaming support is unavailable before transfer.
