@@ -9,11 +9,13 @@ from pathlib import Path
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +89,35 @@ class SecretTool(unittest.TestCase):
         self.assertNotIn("No sshgo password stored", blob)
         return result.stdout.strip(), self.log.read_text().splitlines()
 
+    def test_mac_existence_check_requests_only_the_item_reference(self):
+        mod = load_auth()
+        backend = object.__new__(mod.MacKeychain)
+        backend.find = mock.Mock(return_value=0)
+        backend.release = mock.Mock()
+        self.assertTrue(backend.exists(b"service", b"account"))
+        self.assertEqual(backend.find.call_args.args[-3:-1], (None, None))
+        self.assertIsNotNone(backend.find.call_args.args[-1])
+        backend.release.assert_called_once()
+
+    def test_exists_queries_metadata_only_or_omits_the_hint(self):
+        mod = load_auth()
+        backend = mod.SecretService(str(self.tool))
+        with mock.patch.object(mod.shutil, "which", return_value=None), \
+                mock.patch.object(mod.subprocess, "run") as call:
+            self.assertFalse(backend.exists(b"test", b"alice"))
+            call.assert_not_called()
+        with mock.patch.object(mod.shutil, "which", return_value="/test/gdbus"), \
+                mock.patch.object(mod.subprocess, "run") as call:
+            call.return_value.returncode = 0
+            call.return_value.stdout = b"(@ao [], @ao [])"
+            self.assertFalse(backend.exists(b"test", b"alice"))
+            call.return_value.stdout = b"([objectpath '/test/item'], @ao [])"
+            self.assertTrue(backend.exists(b"test", b"alice"))
+            argv = call.call_args.args[0]
+            self.assertEqual(argv[0], "/test/gdbus")
+            self.assertIn("org.freedesktop.Secret.Service.SearchItems", argv)
+            self.assertEqual(json.loads(argv[-1]), {"service": "test", "account": "alice"})
+
     def test_backend_failure_is_not_reported_as_absence(self):
         status, calls = self.delete("daemon-down")
         self.assertEqual(status, "error")
@@ -114,6 +145,7 @@ class ForgetCLI(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.ssh_log = self.home / "ssh-log"
         self.auth_log = self.home / "auth-log"
         stub = self.home / "ssh"
@@ -184,6 +216,63 @@ class ForgetCLI(unittest.TestCase):
         self.assertEqual(failed.returncode, 1, failed.stderr)
         self.assertIn("sshgo: could not delete the keyring item.", failed.stderr)
         self.assertNotIn("No sshgo password stored", failed.stdout + failed.stderr)
+
+
+class AuthenticationEvents(unittest.TestCase):
+    def record(self, message):
+        mod = load_auth()
+        state = mock.Mock(service=b"endpoint", account=b"alice", pending=b"pending")
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as log, mock.patch.object(mod.sys, "stderr") as stderr:
+            with os.fdopen(writer, "wb") as sink:
+                sink.write(message + b"\r\n")
+            mod.auth_events(log.fileno(), mock.Mock(pid=3921), state)
+        return state, stderr
+
+    def test_openssh_password_success_with_or_without_binary_name(self):
+        for tag in (b"pid=3921", b"bin=ssh, pid=3921"):
+            with self.subTest(tag=tag):
+                state, stderr = self.record(
+                    b'sshconnect2.c:ssh_userauth2():577 (' + tag +
+                    b'): Authenticated to 127.0.0.1 (via proxy) using "password".')
+                state.backend.store.assert_called_once_with(b"endpoint", b"alice", b"pending")
+                self.assertIsNone(state.pending)
+                stderr.buffer.write.assert_not_called()
+
+    def test_auth_success_requires_matching_process_source_and_method(self):
+        prefix = b"sshconnect2.c:ssh_userauth2():573 (pid=3921): "
+        message = b'Authenticated to 127.0.0.1 ([127.0.0.1]:24101) using "password".'
+        for line in (message, prefix.replace(b"3921", b"3925") + message,
+                     prefix + message.replace(b"password", b"keyboard-interactive"),
+                     prefix + message.replace(b"password", b"publickey")):
+            with self.subTest(line=line):
+                state, _ = self.record(line)
+                state.backend.store.assert_not_called()
+
+
+class ManagedChild(unittest.TestCase):
+    def test_terminating_only_the_wrapper_reaps_its_child(self):
+        script = _load_snippet() + (
+            "import os, sys\n"
+            "reader, writer = os.pipe()\n"
+            "child = 'import os, time; print(os.getpid(), flush=True); time.sleep(15)'\n"
+            "sys.exit(mod.run_child([sys.executable, '-c', child], os.environ, reader, object()))\n"
+        )
+        with subprocess.Popen(["python3", "-c", script], start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as wrapper:
+            try:
+                self.assertTrue(select.select([wrapper.stdout], [], [], 5)[0])
+                pid = int(wrapper.stdout.readline())
+                wrapper.terminate()
+                _, stderr = wrapper.communicate(timeout=4)
+                self.assertEqual(wrapper.returncode, 128 + signal.SIGTERM, stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+            finally:
+                try:
+                    os.killpg(wrapper.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 class Askpass(unittest.TestCase):

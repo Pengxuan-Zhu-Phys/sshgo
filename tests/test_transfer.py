@@ -200,6 +200,154 @@ class Transfers(unittest.TestCase):
             transfer.send(io.BytesIO(), folder, True)
 
 
+    def test_manifest_requires_unique_ordered_entries_and_safe_paths(self):
+        for rows in (
+            [], [["payload/x", 0]], [["payload", None], ["payload", None]],
+            [["payload", 0], ["payload/data", 1]], [["payload", -1]],
+            [["payload", None], ["payload/../file", 3]],
+            [["payload", None], ["payload/missing/leaf", 2]],
+        ):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                transfer.load_inventory({"entries": rows})
+
+    def test_incremental_archive_must_exactly_match_requested_paths_types_and_sizes(self):
+        tree = self.root / "tree"
+        tree.mkdir()
+        (tree / "data").write_bytes(b"new")
+        (tree / "empty").mkdir()
+        entries = transfer.inventory(tree)
+        target = self.remote / "tree"
+        target.mkdir()
+        (target / "data").write_bytes(b"old")
+        (target / "other").write_bytes(b"keep")
+        requested = set(entries) - {"payload"}
+        for change in ("missing", "extra", "type", "size"):
+            with self.subTest(change=change):
+                actual = dict(entries)
+                if change == "missing":
+                    (tree / "empty").rmdir()
+                elif change == "extra":
+                    (tree / "other").write_bytes(b"unlisted")
+                elif change == "type":
+                    actual["payload/empty"] = 0
+                else:
+                    actual["payload/data"] = 4
+                wire = io.BytesIO()
+                sent = transfer.inventory(tree)
+                transfer.send(wire, tree, entries=sent, requested=set(sent) - {"payload"})
+                if change == "missing":
+                    (tree / "empty").mkdir()
+                if change == "extra":
+                    (tree / "other").unlink()
+                with self.assertRaises(ValueError):
+                    transfer.receive(io.BytesIO(wire.getvalue()), target, entries=actual,
+                                     requested=requested, hashes={})
+                self.assertEqual((target / "data").read_bytes(), b"old")
+                self.assertEqual((target / "other").read_bytes(), b"keep")
+                self.assertFalse((target / "empty").exists())
+                self.assertFalse(list(target.glob(".sshgo-*")))
+
+    def test_existing_case_alias_cannot_overwrite_a_skipped_file(self):
+        lower = self.remote / "a.txt"
+        upper = self.remote / "A.txt"
+        lower.write_bytes(b"old")
+        entries = {"payload": None, "payload/A.txt": 3, "payload/a.txt": 3}
+        if not upper.exists():
+            # A case-sensitive filesystem must allow both names. Also
+            # simulate case-insensitive lookup so Linux exercises the veto.
+            self.assertEqual(transfer.candidates(entries, self.remote), ([2], [1]))
+        original = Path.lstat
+
+        def lookup(path):
+            return original(lower if path == upper else path)
+
+        with mock.patch.object(Path, "lstat", lookup if not upper.exists() else original):
+            with self.assertRaisesRegex(ValueError, "name collision"):
+                transfer.candidates(entries, self.remote)
+        self.assertEqual(lower.read_bytes(), b"old")
+
+    def test_missing_or_changed_skipped_entries_veto_publication(self):
+        source = self.root / "tree"
+        source.mkdir()
+        (source / "changed").write_text("new")
+        (source / "same").write_text("same")
+        (self.remote / "same").write_text("same")
+        (self.remote / "changed").write_text("old")
+        entries = transfer.inventory(source)
+        hashes = {"payload/same": transfer.hash_file(source / "same")}
+        requested = {"payload/changed"}
+        wire = io.BytesIO()
+        transfer.send(wire, source, entries=entries, requested=requested, hashes=hashes.copy())
+        (self.remote / "same").write_text("edit")
+        with self.assertRaisesRegex(ValueError, "Skipped file changed"):
+            transfer.receive(io.BytesIO(wire.getvalue()), self.remote, entries=entries,
+                             requested=requested, hashes=hashes)
+        self.assertEqual((self.remote / "changed").read_text(), "old")
+
+    def test_first_send_reads_source_content_once_and_no_unverified_skips(self):
+        with mock.patch.object(transfer, "hash_file", side_effect=AssertionError("pre-hash")):
+            entries = transfer.inventory(self.local)
+            selected, hashes = transfer.offer_files(io.BytesIO(b'{"send":[0]}\n'), io.BytesIO(),
+                                                     self.local, entries)
+            stream = io.BytesIO()
+            digest = transfer.send(stream, self.local, entries=entries, requested=selected, hashes=hashes)
+        self.assertEqual(digest, hashlib.sha256(self.local.read_bytes()).hexdigest())
+        for response in (b'{"send":[]}\n', b'{"send":[0,0]}\n', b'{"send":[1]}\n'):
+            with self.assertRaises(ValueError):
+                transfer.offer_files(io.BytesIO(response), io.BytesIO(), self.local, entries)
+
+    def test_source_directory_replaced_during_negotiation_is_rejected(self):
+        tree = self.root / "tree"
+        tree.mkdir()
+        (tree / "data").write_text("data")
+        entries = transfer.inventory(tree)
+        moved = self.root / "moved"
+        tree.rename(moved)
+        tree.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Source directory changed"):
+            transfer.offer_files(io.BytesIO(b'{"hash":[1]}\n'), io.BytesIO(), tree, entries)
+        with self.assertRaisesRegex(ValueError, "Source directory changed"):
+            transfer.send(io.BytesIO(), tree, entries=entries, requested={"payload/data"})
+
+    def test_hashing_checks_size_and_timestamp(self):
+        with self.assertRaisesRegex(ValueError, "before hashing"):
+            transfer.hash_file(self.local, self.local.stat().st_size + 1)
+        original = os.read
+
+        def touch_once(fd, count):
+            data = original(fd, count)
+            if data:
+                os.utime(self.local, ns=(0, 0))
+            return data
+
+        with mock.patch.object(os, "read", touch_once), self.assertRaisesRegex(ValueError, "while hashing"):
+            transfer.hash_file(self.local)
+
+    def test_modified_same_size_readonly_file_still_vetoes_the_merge(self):
+        msg = io.BytesIO()
+        transfer.write_control(msg, {"entries": [["payload", None], ["payload/target", 3]]})
+        transfer.write_control(msg, {"hashes": [hashlib.sha256(b"new").hexdigest()]})
+        msg.seek(0)
+        with mock.patch.object(os, "access", side_effect=lambda path, mode: mode != os.W_OK):
+            with self.assertRaisesRegex(PermissionError, "not writable"):
+                transfer.request_files(msg, io.BytesIO(), self.remote)
+        self.unchanged()
+
+    def test_partial_send_does_not_scan_the_selection_for_each_skipped_path(self):
+        class Selection(set):
+            def __iter__(self):
+                raise AssertionError("linear scan of selected paths")
+
+        entries = {"payload": None}
+        entries.update({f"payload/f{i}": 0 for i in range(4000)})
+        selected = Selection(name for i, name in enumerate(entries) if i % 2)
+        digest = hashlib.sha256(b"").hexdigest()
+        hashes = dict.fromkeys(entries, digest)
+        with mock.patch.object(transfer, "add", return_value=digest) as add:
+            transfer.send(io.BytesIO(), self.root, entries=entries, requested=selected, hashes=hashes)
+        self.assertEqual(add.call_count, len(selected))
+
+
 class Commands(unittest.TestCase):
     """Replace only the SSH process. Run the actual shell and streamed remote helper."""
 
@@ -213,6 +361,7 @@ class Commands(unittest.TestCase):
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-transfer.py", self.lib / "sshgo-transfer.py")
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         auth = self.lib / "sshgo-auth"
         auth.write_text(
             "#!/usr/bin/env python3\n"
@@ -393,6 +542,57 @@ class Commands(unittest.TestCase):
         self.assertIn("SHA-256 verified", third.stderr)
         self.assertEqual(saved.stat().st_mtime_ns, stamp)
         self.assertEqual((self.host / "tree" / "change").read_text(), "two")
+
+    def test_readonly_unchanged_file_does_not_block_other_updates(self):
+        tree = self.root / "tree"
+        tree.mkdir()
+        (tree / "readonly").write_text("unchanged")
+        (tree / "readonly").chmod(0o444)
+        (tree / "data").write_text("old")
+        self.run_cli("--upload", "sample", tree, ".")
+        target = self.host / "tree"
+        old = (target / "readonly").stat()
+        (tree / "data").write_text("new")
+        result = self.run_cli("--upload", "sample", tree, ".", "--verify")
+        self.assertIn("skipping 1 unchanged", result.stderr)
+        self.assertEqual((target / "data").read_text(), "new")
+        self.assertEqual(old.st_ino, (target / "readonly").stat().st_ino)
+        self.assertEqual((target / "readonly").stat().st_mode & 0o777, 0o444)
+
+    def test_incremental_download_skips_unchanged_and_delivers_empty_directories(self):
+        tree = self.host / "tree"
+        (tree / "nested").mkdir(parents=True)
+        (tree / "nested" / "same").write_text("same")
+        (tree / "other").write_text("old")
+        dest = self.root / "copy"
+        dest.mkdir()
+        self.run_cli("--download", "sample", "tree", dest, "--verify")
+        same = dest / "tree/nested/same"
+        old = same.stat()
+        (tree / "nested/empty").mkdir()
+        (tree / "other").write_text("new")
+        result = self.run_cli("--download", "sample", "tree", dest, "--verify")
+        self.assertIn("skipping 1 unchanged", result.stderr)
+        self.assertTrue((dest / "tree/nested/empty").is_dir())
+        self.assertEqual((dest / "tree/other").read_text(), "new")
+        self.assertEqual(old.st_ino, same.stat().st_ino)
+        again = self.run_cli("--download", "sample", "tree", dest)
+        self.assertIn("unchanged, 0 B sent", again.stderr)
+        self.assertEqual(result.stderr.split("SHA-256 verified  ")[1].splitlines()[0],
+                         again.stderr.split("SHA-256 verified  ")[1].splitlines()[0])
+
+    def test_disappearing_empty_directory_never_gets_a_verified_receipt(self):
+        tree = self.root / "tree"
+        (tree / "empty").mkdir(parents=True)
+        (tree / "data").write_text("changed")
+        (self.host / "simulate").write_text(
+            "import pathlib\n"
+            "(pathlib.Path(os.environ['TEST_REMOTE']).parent / 'tree/empty').rmdir()\n"
+        )
+        result = self.run_cli("--upload", "sample", tree, ".", "--verify", rc=1)
+        self.assertNotIn("SHA-256 verified", result.stderr)
+        self.assertFalse((self.host / "tree").exists())
+        self.assertFalse((self.root / "fallback").exists())
 
     def test_veto_leaves_destination_unchanged(self):
         folder = self.root / "tree"

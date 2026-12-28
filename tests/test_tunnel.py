@@ -1,4 +1,4 @@
-"""The tunnel ready line follows a loopback accept and names the remote host."""
+"""Only the transport that established the forward can announce readiness."""
 
 import os
 from pathlib import Path
@@ -26,12 +26,13 @@ class Tunnel(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.log = self.home / "tunnel-log"
         self.listen_log = self.home / "listen-log"
         auth = self.lib / "sshgo-auth"
         auth.write_text(textwrap.dedent("""\
             #!/usr/bin/env python3
-            import os, socket, sys, time
+            import os, socket, subprocess, sys, time
             args = sys.argv[1:]
             with open(os.environ["TUNNEL_LOG"], "a") as handle:
                 handle.write("\\0".join(args) + "\\n")
@@ -49,6 +50,9 @@ class Tunnel(unittest.TestCase):
             server.listen(8)
             with open(os.environ["LISTEN_LOG"], "a") as handle:
                 handle.write("bound\\n")
+            assert "PermitLocalCommand=yes" in args
+            command = next(x.split("=", 1)[1] for x in args if x.startswith("LocalCommand="))
+            subprocess.run(["/bin/sh", "-c", command], check=True)
             server.settimeout(0.2)
             deadline = time.time() + 20
             while time.time() < deadline:
@@ -68,7 +72,6 @@ class Tunnel(unittest.TestCase):
             TUNNEL_LOG=str(self.log),
             LISTEN_LOG=str(self.listen_log),
             TUNNEL_MODE="listen",
-            SSHGO_TUNNEL_PROBE_SECONDS="2",
             NO_COLOR="1",
         )
 
@@ -122,12 +125,12 @@ class Tunnel(unittest.TestCase):
             selector.close()
         return data
 
-    def test_ready_line_follows_loopback_accept(self):
+    def test_ready_follows_bind_without_connecting_to_the_service(self):
         port = self.free_port()
         proc = self.launch("sample", "5432", str(port), "db.internal")
         try:
             seen = self.read_stderr_until(proc, "is open", 5)
-            self.assertIn(b"accept", self.listen_log.read_bytes())
+            self.assertEqual(self.listen_log.read_text(), "bound\n")
             text = seen.decode()
             self.assertIn(f"127.0.0.1:{port} -> db.internal:5432 is open", text)
             self.assertNotIn("http://", text)
@@ -148,27 +151,67 @@ class Tunnel(unittest.TestCase):
         try:
             seen = self.read_stderr_until(proc, "is open", 5)
             self.assertIn(f"127.0.0.1:{port} -> 127.0.0.1:5432 is open".encode(), seen)
-            self.assertIn(b"accept", self.listen_log.read_bytes())
+            self.assertEqual(self.listen_log.read_text(), "bound\n")
         finally:
             self.stop(proc)
 
-    def test_ready_line_is_absent_before_accept(self):
+    def test_unrelated_listener_never_counts_as_ready(self):
         self.env["TUNNEL_MODE"] = "nolisten"
-        self.env["SSHGO_TUNNEL_PROBE_SECONDS"] = "0.4"
-        port = self.free_port()
-        proc = self.launch("sample", "5432", str(port), "db.internal")
-        try:
-            seen = self.read_stderr_until(proc, "not accepting", 4)
-            text = seen.decode()
-            self.assertIn(
-                f"sshgo: tunnel process is running, but 127.0.0.1:{port} is not accepting connections yet.",
-                text,
-            )
-            self.assertNotIn("is open", text)
-            self.assertNotIn("http://", text)
-        finally:
-            stdout, stderr = self.stop(proc)
-        self.assertNotIn("is open", (stdout + stderr).decode())
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen(4)
+            other.settimeout(0.1)
+            port = other.getsockname()[1]
+            proc = self.launch("sample", "5432", str(port), "db.internal")
+            try:
+                seen = self.read_stderr_until(proc, "is open", 1)
+                self.assertTrue(self.log.read_text())
+                self.assertNotIn(b"is open", seen)
+                with self.assertRaises(socket.timeout):
+                    other.accept()
+            finally:
+                self.stop(proc)
+
+    def test_interrupt_reaps_managed_openssh_during_handshake(self):
+        # No authentication, user config or keyring. Hold a real SSH client at
+        # its initial banner so the signal arrives before any forward exists.
+        auth = self.lib / "sshgo-auth"
+        auth.write_text(textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import os, runpy, subprocess, sys
+            from pathlib import Path
+            mod = runpy.run_path(os.environ["AUTH_SOURCE"])
+            original = subprocess.Popen
+            def record(*args, **kwargs):
+                child = original(*args, **kwargs)
+                Path(os.environ["TUNNEL_LOG"]).write_text(str(child.pid))
+                return child
+            subprocess.Popen = record
+            args = ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentityAgent=none",
+                    "-o", "HostName=127.0.0.1", "-p", os.environ["TEST_PORT"], *sys.argv[1:]]
+            settings = dict(user="test", hostname="127.0.0.1", port=os.environ["TEST_PORT"])
+            sys.exit(mod["run_managed"](args, settings, None, object(), 0))
+        """))
+        self.env["AUTH_SOURCE"] = str(SRC / "sshgo-auth")
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            server.settimeout(5)
+            self.env["TEST_PORT"] = str(server.getsockname()[1])
+            proc = self.launch("sample", "5432", str(self.free_port()))
+            try:
+                with server.accept()[0] as conn:
+                    conn.settimeout(3)
+                    self.assertTrue(conn.recv(256).startswith(b"SSH-"))
+                    pid = int(self.log.read_text())
+                    os.killpg(proc.pid, signal.SIGINT)
+                    _, stderr = proc.communicate(timeout=5)
+                    self.assertNotIn(b"is open", stderr)
+                    self.assertIn(proc.returncode, (130, -signal.SIGINT))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+            finally:
+                self.stop(proc)
 
     def test_child_exit_prints_no_ready_line(self):
         self.env["TUNNEL_MODE"] = "exit"

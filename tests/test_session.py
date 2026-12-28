@@ -23,6 +23,7 @@ class Session(unittest.TestCase):
         self.fake = self.home / "fakebin"
         self.fake.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.auth_log = self.home / "auth-log"
         self.tmux_log = self.home / "tmux-log"
         auth = self.lib / "sshgo-auth"

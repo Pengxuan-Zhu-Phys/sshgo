@@ -3,12 +3,14 @@
 
 import ctypes
 import getpass
+import json
 import os
 from pathlib import Path
 import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -18,9 +20,13 @@ import threading
 import warnings
 
 
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from sshgo_ssh import effective_config, jump_arguments, split_jumps  # noqa: E402
+
+
 SSH = "/usr/bin/ssh"
 AUTH_LOG = "sshconnect2.c:ssh_userauth2():*"
-HERE = Path(__file__).resolve().parent
 SOCKET_VAR = "SSHGO_AUTH_SOCKET"
 PROMPT_VAR = "SSHGO_AUTH_PROMPT"
 DEPTH_VAR = "SSHGO_AUTH_DEPTH"
@@ -98,14 +104,12 @@ class MacKeychain:
             self.release(item)
 
     def exists(self, service, account):
-        # Stay silent. A dialog or -w would put the secret on a readable stream.
-        self.api.SecKeychainSetUserInteractionAllowed(False)
-        value = ctypes.c_void_p()
-        length = ctypes.c_uint32()
+        # Request only the item reference, never the password data.
+        item = ctypes.c_void_p()
         status = self.find(None, len(service), service, len(account), account,
-                           ctypes.byref(length), ctypes.byref(value), None)
+                           None, None, ctypes.byref(item))
         if status == 0:
-            self.free(None, value)
+            self.release(item)
             return True
         if status == -25300:
             return False
@@ -169,11 +173,23 @@ class SecretService:
         return result.returncode == 0
 
     def exists(self, service, account):
-        result = subprocess.run(
-            [self.executable, "lookup", "service", service, "account", account],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-        return result.returncode == 0
+        # secret-tool lookup/search can fetch secret values or prompt for an
+        # unlock. SearchItems returns object paths only. Omit this optional
+        # diagnostic on desktops without gdbus.
+        gdbus = shutil.which("gdbus")
+        if not gdbus:
+            return False
+        attrs = {"service": os.fsdecode(service), "account": os.fsdecode(account)}
+        try:
+            result = subprocess.run(
+                [gdbus, "call", "--session", "--dest", "org.freedesktop.secrets",
+                 "--object-path", "/org/freedesktop/secrets", "--method",
+                 "org.freedesktop.Secret.Service.SearchItems", json.dumps(attrs)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0 and b"/" in result.stdout
 
     def delete(self, service, account):
         # clear is non-zero both for a missing item and a dead daemon.
@@ -361,30 +377,15 @@ def parsed_options(arguments):
     return options, forwarded
 
 
-def effective_config(arguments):
-    result = subprocess.run(
-        [SSH, "-G", "-o", "LogLevel=ERROR", *arguments],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
-    )
-    if result.returncode:
-        return {}
-    return dict(
-        line.split(" ", 1) for line in os.fsdecode(result.stdout).splitlines() if " " in line
-    )
-
-
 def jump_proxy(settings, flags, depth):
-    route = settings["proxyjump"].split(",")
-    if any(not hop or hop.startswith("-") for hop in route) or depth >= 16:
+    route = split_jumps(settings["proxyjump"])
+    if not route or depth >= 16:
         return None
     destination = settings["hostname"]
     port = settings["port"]
     if not re.fullmatch(r"[A-Za-z0-9._:-]+", destination) or not port.isdecimal():
         return None
-    last = route.pop()
-    # Let OpenSSH parse user, port, IPv6 brackets, and URI syntax.
-    if not last.startswith("ssh://") and (":" in last or last.endswith("]")):
-        last = "ssh://" + last
+    last = jump_arguments(route.pop())
     command = [sys.executable, str(HERE / "sshgo-auth"), "--transport"]
     if "F" in flags:
         command += ["-F", flags["F"]]
@@ -392,15 +393,16 @@ def jump_proxy(settings, flags, depth):
         command += ["-o", "ProxyJump=" + ",".join(route)]
     if "v" in flags:
         command += ["-v"]
-    command += ["-W", f"[{destination}]:{port}", "--", last]
+    command += ["-W", f"[{destination}]:{port}", *last]
     # OpenSSH expands percent tokens before invoking the shell.
     return shlex.join(command).replace("%", "%%")
 
 
 def auth_events(fd, child, state):
     # Only the client's own source-tagged diagnostic can confirm which method worked.
+    # OpenSSH 9.6 reports only pid, while 10.5 also includes bin.
     marker = re.compile(
-        rb'^sshconnect2\.c:ssh_userauth2\(\):\d+ \(bin=[^,\r\n]+, pid='
+        rb'^sshconnect2\.c:ssh_userauth2\(\):\d+ \((?:bin=[^,\r\n]+, )?pid='
         + str(child.pid).encode()
         + rb'\): Authenticated to .+ using "([^"\r\n]+)"\.$'
     )
@@ -430,6 +432,36 @@ def auth_events(fd, child, state):
                     print("sshgo: login succeeded, but the password could not be saved to the keyring.",
                           file=sys.stderr)
             state.pending = None
+
+
+def run_child(command, env, reader, state):
+    """Forward termination to OpenSSH even when only the wrapper was signalled."""
+    stopped = None
+    child = None
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = signum
+        if child is not None:
+            child.terminate()
+
+    signals = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+    previous = {sig: signal.signal(sig, stop) for sig in signals}
+    try:
+        child = subprocess.Popen(command, env=env)
+        if stopped is not None:
+            child.terminate()
+        auth_events(reader, child, state)
+        status = child.wait()
+        if stopped is not None:
+            return 128 + stopped
+        return status if status >= 0 else 128 - status
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def run_managed(arguments, settings, proxy, backend, depth):
@@ -481,10 +513,7 @@ def run_managed(arguments, settings, proxy, backend, depth):
                                     "gssapi-with-mic,hostbased,publickey,password,keyboard-interactive"]
                     if proxy:
                         command += ["-o", "ProxyUseFdpass=no", "-o", f"ProxyCommand={proxy}"]
-                    with subprocess.Popen([*command, *arguments], env=env) as child:
-                        auth_events(reader, child, state)
-                        status = child.wait()
-                        return status if status >= 0 else 128 - status
+                    return run_child([*command, *arguments], env, reader, state)
                 finally:
                     state.shutdown()
                     thread.join()
@@ -496,7 +525,7 @@ def run_managed(arguments, settings, proxy, backend, depth):
 def transport(arguments):
     flags, forwarded = parsed_options(arguments)
     depth = int(os.environ.get(DEPTH_VAR, "0"))
-    settings = effective_config(arguments) if not flags.keys() & {"E", "G", "O", "Q", "V", "y"} else {}
+    settings = effective_config(SSH, arguments) if not flags.keys() & {"E", "G", "O", "Q", "V", "y"} else {}
     if (
         not {"hostname", "port", "user"} <= settings.keys()
         or settings.get("batchmode") == "yes"

@@ -23,6 +23,7 @@ class Completion(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         shutil.copyfile(SRC / "sshgo.zsh", self.lib / "sshgo.zsh")
         self.log = self.home / "sshgo-args"
         self.ssh_log = self.home / "ssh-calls"
@@ -143,10 +144,12 @@ class Completion(unittest.TestCase):
     def test_packaging_installs_helper_and_completion(self):
         deb = (ROOT / "scripts/build-deb.sh").read_text()
         self.assertIn("usr/lib/sshgo/sshgo-hosts.py", deb)
+        self.assertIn("usr/lib/sshgo/sshgo_ssh.py", deb)
         self.assertIn("usr/share/zsh/vendor-completions/_sshgo", deb)
         formula = (ROOT / "packaging/homebrew/sshgo.rb.in").read_text()
         self.assertIn('zsh_completion.install "src/_sshgo"', formula)
         self.assertIn("src/sshgo-hosts.py", formula)
+        self.assertIn("src/sshgo_ssh.py", formula)
         renderer = (ROOT / "scripts/render-homebrew-formula.py").read_text()
         self.assertIn("@VERSION@", renderer)
         self.assertIn("@SHA256@", renderer)

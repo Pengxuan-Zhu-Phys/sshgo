@@ -2,6 +2,8 @@
 
 import json
 import os
+import runpy
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ class Doctor(unittest.TestCase):
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo.zsh", self.lib / "sshgo.zsh")
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.log = self.home / "ssh-log"
         self.stub = self.home / "ssh"
         self.stub.write_text(textwrap.dedent("""\
@@ -62,7 +65,7 @@ class Doctor(unittest.TestCase):
             "jump": "user jumper\nhostname jump.example\nport 2222\nproxyjump none\nproxycommand none\n",
         }
 
-    def run_doctor(self, *args, mode="ok", timeout=8):
+    def run_doctor(self, *args, mode="ok", timeout=8, manual=False):
         self.log.write_text("")
         env = dict(os.environ)
         env.update(
@@ -75,7 +78,7 @@ class Doctor(unittest.TestCase):
             NO_COLOR="1",
         )
         return subprocess.run(
-            ["zsh", "-f", "-c", 'source "$0"; sshgo "$@"', str(ZSH), "doctor", *args],
+            ["zsh", "-f", "-c", 'source "$0"; sshgo "$@"', str(ZSH), *(["--manual"] if manual else []), "doctor", *args],
             env=env, capture_output=True, text=True, timeout=timeout,
         )
 
@@ -155,6 +158,46 @@ class Doctor(unittest.TestCase):
         self.assertIn("CheckHostIP=no", joined)
         self.assertNotIn("PasswordAuthentication=no", joined)
         self.assertNotIn("saved-secret", joined)
+
+    def test_manual_denial_never_contacts_the_keyring(self):
+        auth = self.lib / "sshgo-auth"
+        auth.write_text('#!/bin/sh\ntouch "$HOME/called"\nexit 0\n')
+        result = self.run_doctor("lab", mode="denied", manual=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("authentication failed", result.stderr)
+        self.assertFalse((self.home / "called").exists())
+        self.assertNotIn("saved sshgo password", result.stderr)
+
+    def test_explicit_port_resolves_the_same_alias_for_doctor_and_auth(self):
+        helper = runpy.run_path(str(SRC / "sshgo-hosts.py"))
+        auth = runpy.run_path(str(SRC / "sshgo-auth"))
+        cfg = self.home / ".ssh" / "config"
+        cfg.write_text("Host jump\n  HostName relay.example\n  Port 2200\n")
+        self.stub.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F "{cfg}" "$@"\n')
+        for spec, expected in (("bob@jump:2222", "relay.example"),
+                               ("bob@[::1]:2222", "::1"),
+                               ("ssh://bob@jump:2222", "relay.example")):
+            with self.subTest(spec=spec):
+                route = helper["_flatten"](str(self.stub), [spec], 1, set())
+                proxy = auth["jump_proxy"](dict(proxyjump=spec, hostname="lab", port="22"), {}, 0)
+                args = helper["_hop_argv"](str(self.stub), route[0]["hop"], "lab", "22", None)
+                self.assertEqual(args[-4:], shlex.split(proxy)[-4:])
+                self.assertEqual(args[-4:-1], ["-p", "2222", "--"])
+                self.assertEqual(route[0]["hostname"], expected)
+                self.assertEqual(route[0]["port"], "2222")
+
+    def test_explicit_jump_prefix_overrides_the_second_hops_route(self):
+        self.configs["lab"] = "user me\nhostname lab.example\nport 22\nproxyjump a,b\n"
+        self.configs["a"] = "user me\nhostname a.example\nport 2222\n"
+        self.configs["b"] = "user me\nhostname b.example\nport 22\nproxyjump a\n"
+        result = self.run_doctor("lab")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.invocations()
+        self.assertEqual([item[-1] for item in calls if "-G" in item], ["lab", "a", "b"])
+        chain = next(arg for arg in calls[-1] if arg.startswith("ProxyCommand="))
+        self.assertEqual(chain.count(" -W "), 2)
+        self.assertIn("[b.example]:22", chain)
+        self.assertIn("[lab.example]:22", chain)
 
     def test_jump_probe_timeout_is_reported(self):
         self.configs["lab"] = (

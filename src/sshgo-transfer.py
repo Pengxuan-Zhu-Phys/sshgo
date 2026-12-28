@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -58,6 +57,8 @@ def destination(name, basename):
         raise ValueError("The destination cannot be a symbolic link.")
     if path.is_dir():
         path = path / basename
+        if basename != "." and path.exists() and basename not in os.listdir(path.parent):
+            raise ValueError(f"Destination name collision: {path}")
     elif name.endswith("/") or name.endswith("/."):
         raise ValueError("The destination directory does not exist.")
     if not path.parent.is_dir():
@@ -74,23 +75,29 @@ def _refuse(path, mode):
         raise ValueError(f"Only regular files and directories are supported: {path}")
 
 
-def preflight_tree(path):
-    """Count regular files without following links. nbytes is st_size, not blocks."""
-    files = 0
-    nbytes = 0
+def inventory(path):
+    """Snapshot names, types and sizes. Defer reading file data until needed."""
+    entries = {}
 
-    def walk(current):
-        nonlocal files, nbytes
+    def walk(current, name):
         meta = current.lstat()
         _refuse(current, meta.st_mode)
-        if stat.S_ISDIR(meta.st_mode):
+        directory = stat.S_ISDIR(meta.st_mode)
+        entries[name] = None if directory else meta.st_size
+        if directory:
             for child in sorted(current.iterdir()):
-                walk(child)
-        else:
-            files += 1
-            nbytes += meta.st_size
+                walk(child, name + "/" + child.name)
 
-    walk(Path(path))
+    walk(Path(path), "payload")
+    return entries
+
+
+def totals(entries, names=None):
+    files = nbytes = 0
+    for name, size in entries.items():
+        if size is not None and (names is None or name in names):
+            files += 1
+            nbytes += size
     return files, nbytes
 
 
@@ -148,52 +155,6 @@ class Progress:
         )
 
 
-class Pushback:
-    """Read a control line, then leave the following gzip bytes on the same stream."""
-
-    def __init__(self, stream):
-        self.stream = stream
-        self.pending = b""
-
-    def read_line(self, limit):
-        data = self.pending
-        self.pending = b""
-        while b"\n" not in data:
-            if len(data) > limit:
-                raise ValueError(MANIFEST_TOO_BIG)
-            # BufferedReader.read(n) waits until n bytes or EOF. A short control
-            # line would stall the peer that is waiting to write the next one.
-            reader = getattr(self.stream, "read1", self.stream.read)
-            chunk = reader(min(65536, max(1, limit - len(data) + 1)))
-            if not chunk:
-                break
-            data += chunk
-        newline = data.find(b"\n")
-        if newline < 0:
-            if len(data) > limit:
-                raise ValueError(MANIFEST_TOO_BIG)
-            return data
-        if newline > limit:
-            raise ValueError(MANIFEST_TOO_BIG)
-        self.pending = data[newline + 1:]
-        return data[:newline + 1]
-
-    def read(self, size=-1):
-        if size is None or size < 0:
-            data = self.pending
-            self.pending = b""
-            rest = self.stream.read()
-            return data + (rest or b"")
-        if self.pending:
-            take = self.pending[:size]
-            self.pending = self.pending[size:]
-            if len(take) == size:
-                return take
-            rest = self.stream.read(size - len(take))
-            return take + (rest or b"")
-        return self.stream.read(size)
-
-
 def write_bytes(stream, data):
     stream.write(data)
     stream.flush()
@@ -232,167 +193,194 @@ class Manifest:
         return self.single or self.tree.hexdigest()
 
 
-def hash_file(path):
+def hash_file(path, size=None):
     digest = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or (size is not None and before.st_size != size):
+            raise ValueError(f"File changed before hashing: {path}")
         while True:
             data = os.read(fd, BLOCK)
             if not data:
                 break
             digest.update(data)
+        after = os.fstat(fd)
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"File changed while hashing: {path}")
     finally:
         os.close(fd)
     return digest.hexdigest()
 
 
-def _covered(name, only):
-    if only is None or name in only:
-        return True
-    prefix = name + "/"
-    return any(item.startswith(prefix) for item in only)
-
-
-def add(archive, path, name, tree, only=None, on_bytes=None):
-    if only is not None and not _covered(name, only):
-        return
-    meta = path.lstat()
-    _refuse(path, meta.st_mode)
-    entry = tarfile.TarInfo(name)
-    entry.mode = meta.st_mode & 0o777
-    if stat.S_ISDIR(meta.st_mode):
-        if only is None or name in only:
-            entry.type = tarfile.DIRTYPE
-            archive.addfile(entry)
-            tree.record(name, None)
-        for child in sorted(path.iterdir()):
-            add(archive, child, name + "/" + child.name, tree, only, on_bytes)
-    else:
-        if only is not None and name not in only:
-            return
-        entry.size = meta.st_size
-        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as handle:
-            reader = HashReader(handle, on_bytes)
-            archive.addfile(entry, reader)
-            end = os.fstat(handle.fileno())
-            if not os.path.samestat(meta, end) or (meta.st_size, meta.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
-                raise ValueError(f"Source changed during transfer: {path}")
-            tree.record(name, reader.sha.hexdigest())
-
-
-def manifest_of(path):
-    entries = []
-    tree = Manifest()
-
-    def walk(current, name):
-        meta = current.lstat()
-        _refuse(current, meta.st_mode)
-        if stat.S_ISDIR(meta.st_mode):
-            entries.append([name, None, 0])
-            tree.record(name, None)
-            for child in sorted(current.iterdir()):
-                walk(child, name + "/" + child.name)
-        else:
-            digest = hash_file(current)
-            entries.append([name, digest, meta.st_size])
-            tree.record(name, digest)
-
-    walk(Path(path), "payload")
-    return {"digest": tree.hexdigest(), "entries": entries}
-
-
-def dump_manifest(manifest):
-    line = json.dumps(manifest, ensure_ascii=True).encode("ascii") + b"\n"
-    if len(line) > MANIFEST_LIMIT:
-        raise ValueError(MANIFEST_TOO_BIG)
-    return line
-
-
-def load_manifest(line):
-    if not line or len(line) > MANIFEST_LIMIT or not line.endswith(b"\n"):
-        raise ValueError(MANIFEST_TOO_BIG if line and len(line) > MANIFEST_LIMIT else "Invalid transfer manifest.")
-    try:
-        payload = json.loads(line.decode("ascii"))
-        entries = []
-        for name, digest, size in payload["entries"]:
-            if not isinstance(name, str):
-                raise ValueError("Invalid transfer path.")
-            if digest is not None and (not isinstance(digest, str) or len(digest) != 64):
-                raise ValueError("Invalid transfer manifest.")
-            entries.append([name, digest, int(size)])
-        digest = payload["digest"]
-        if not isinstance(digest, str) or len(digest) != 64:
-            raise ValueError("Invalid transfer manifest.")
-    except (KeyError, TypeError, ValueError) as exc:
-        if str(exc).startswith("Invalid") or str(exc) == MANIFEST_TOO_BIG:
-            raise
-        raise ValueError("Invalid transfer manifest.") from exc
-    return {"digest": digest, "entries": entries}
-
-
 def entry_path(root, name):
-    if not isinstance(name, str) or "\0" in name or name.startswith("/"):
+    if not isinstance(name, str) or "\0" in name:
         raise ValueError("Invalid transfer path.")
     parts = name.split("/")
-    if not parts or parts[0] != "payload" or any(part in ("", ".", "..") for part in parts):
+    if parts[0] != "payload" or any(part in ("", ".", "..") for part in parts):
         raise ValueError("Invalid transfer path.")
     return root.joinpath(*parts[1:]) if len(parts) > 1 else root
 
 
-def compare_manifest(manifest, root):
-    """Veto the whole tree before naming paths to resend."""
+def write_control(stream, message):
+    line = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+    if len(line) > MANIFEST_LIMIT:
+        raise ValueError(MANIFEST_TOO_BIG)
+    write_bytes(stream, line)
+
+
+def read_control(stream):
+    # BufferedReader.readline leaves the following binary data in the buffer.
+    line = stream.readline(MANIFEST_LIMIT + 1)
+    if len(line) > MANIFEST_LIMIT:
+        raise ValueError(MANIFEST_TOO_BIG)
+    if not line.endswith(b"\n"):
+        raise ValueError("Incomplete transfer negotiation.")
+    message = json.loads(line.decode("ascii"))
+    if not isinstance(message, dict):
+        raise ValueError("Invalid transfer manifest.")
+    return message
+
+
+def load_inventory(message):
+    rows = message.get("entries")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Invalid transfer manifest.")
+    entries = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 2:
+            raise ValueError("Invalid transfer manifest.")
+        name, size = row
+        entry_path(Path("."), name)
+        parent = name.rpartition("/")[0]
+        if name in entries or (name != "payload" and (parent not in entries or entries[parent] is not None)):
+            raise ValueError("Duplicate entry or missing parent directory.")
+        if size is not None and (type(size) is not int or size < 0):
+            raise ValueError("Invalid transfer size.")
+        entries[name] = size
+    return entries
+
+
+def candidates(entries, root):
+    """Reject conflicts before deciding which same-size files need hashing."""
+    compare = []
     send = []
-    for name, digest, _size in manifest["entries"]:
+    spellings = {}
+    for index, (name, size) in enumerate(entries.items()):
         path = entry_path(root, name)
-        if path.is_symlink():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            send.append(index)
+            continue
+        if stat.S_ISLNK(info.st_mode):
             raise ValueError(f"Refusing to replace a symbolic link: {path}")
-        exists = path.exists()
-        if digest is None:
-            if exists and not path.is_dir():
+        if name != "payload":
+            # An existing name must resolve to that directory entry, not to a
+            # different spelling on a case-insensitive destination. For new
+            # names the exclusive creates in the staging tree check collisions.
+            if path.parent not in spellings:
+                spellings[path.parent] = set(os.listdir(path.parent))
+            if path.name not in spellings[path.parent]:
+                raise ValueError(f"Destination name collision: {path}")
+        if size is None:
+            if not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"Destination type conflict: {path}")
-        elif exists and not path.is_file():
+        elif not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Destination type conflict: {path}")
-        if exists and not os.access(path, os.W_OK):
+        elif info.st_size == size and os.access(path, os.R_OK):
+            compare.append(index)
+        else:
+            send.append(index)
+    return compare, send
+
+
+def selected_names(indices, names):
+    if not isinstance(indices, list) or any(
+        type(index) is not int or not 0 <= index < len(names) for index in indices
+    ) or len(set(indices)) != len(indices):
+        raise ValueError("Invalid transfer selection.")
+    return [names[index] for index in indices]
+
+
+def offer_files(incoming, outgoing, source, entries):
+    """Send metadata first. Only hash a file early if the receiver could skip it."""
+    names = list(entries)
+    write_control(outgoing, {"entries": list(entries.items())})
+    reply = read_control(incoming)
+    hashes = {}
+    if "hash" in reply:
+        # The inventory may predate a long SSH authentication prompt.
+        # Recheck directory components before opening any source files.
+        for name, size in entries.items():
+            if size is None and not stat.S_ISDIR(entry_path(source, name).lstat().st_mode):
+                raise ValueError(f"Source directory changed during transfer: {name}")
+        for name in selected_names(reply["hash"], names):
+            if entries[name] is None:
+                raise ValueError("Invalid transfer selection.")
+            hashes[name] = hash_file(entry_path(source, name), entries[name])
+        write_control(outgoing, {"hashes": list(hashes.values())})
+        reply = read_control(incoming)
+    requested = set(selected_names(reply.get("send"), names))
+    if any(size is not None and name not in requested and name not in hashes
+           for name, size in entries.items()):
+        raise ValueError("Unverified file omitted from transfer.")
+    return requested, hashes
+
+
+def request_files(incoming, outgoing, target):
+    entries = load_inventory(read_control(incoming))
+    names = list(entries)
+    compare, send = candidates(entries, target)
+    hashes = {}
+    if compare:
+        write_control(outgoing, {"hash": compare})
+        values = read_control(incoming).get("hashes")
+        if not isinstance(values, list) or len(values) != len(compare):
+            raise ValueError("Invalid transfer hashes.")
+        for index, digest in zip(compare, values):
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("Invalid transfer hash.")
+            name = names[index]
+            hashes[name] = digest
+            if hash_file(entry_path(target, name), entries[name]) != digest:
+                send.append(index)
+    requested = {names[index] for index in send}
+    # Only entries that will actually be replaced require write access.
+    for name in requested:
+        path = entry_path(target, name)
+        if path.exists() and not os.access(path, os.W_OK):
             raise PermissionError(f"Destination is not writable: {path}")
-    for name, digest, size in manifest["entries"]:
-        path = entry_path(root, name)
-        if digest is None:
-            if not path.is_dir():
-                send.append(name)
-            continue
-        if not path.is_file() or path.is_symlink():
-            send.append(name)
-            continue
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != size or hash_file(path) != digest:
-            send.append(name)
-    return {"send": send}
+    write_control(outgoing, {"send": send})
+    return entries, requested, hashes
 
 
-def manifest_totals(manifest):
-    files = 0
-    nbytes = 0
-    for _name, digest, size in manifest["entries"]:
-        if digest is not None:
-            files += 1
-            nbytes += size
-    return files, nbytes
+def tree_digest(entries, hashes):
+    tree = Manifest()
+    for name, size in entries.items():
+        tree.record(name, None if size is None else hashes[name])
+    return tree.hexdigest()
 
 
-def sent_totals(manifest, names):
-    chosen = set(names)
-    files = 0
-    nbytes = 0
-    for name, digest, size in manifest["entries"]:
-        if digest is not None and name in chosen:
-            files += 1
-            nbytes += size
-    return files, nbytes
-
-
-def unchanged_count(manifest, names):
-    chosen = set(names)
-    return sum(1 for name, digest, _size in manifest["entries"] if digest is not None and name not in chosen)
+def add(archive, path, name, size, on_bytes):
+    meta = path.lstat()
+    _refuse(path, meta.st_mode)
+    if (size is None) != stat.S_ISDIR(meta.st_mode) or (size is not None and meta.st_size != size):
+        raise ValueError(f"Source changed during transfer: {path}")
+    entry = tarfile.TarInfo(name)
+    entry.mode = meta.st_mode & 0o777
+    if size is None:
+        entry.type = tarfile.DIRTYPE
+        archive.addfile(entry)
+        return None
+    entry.size = size
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+        reader = HashReader(handle, on_bytes)
+        archive.addfile(entry, reader)
+        end = os.fstat(handle.fileno())
+        if not os.path.samestat(meta, end) or (size, meta.st_mtime_ns) != (end.st_size, end.st_mtime_ns):
+            raise ValueError(f"Source changed during transfer: {path}")
+        return reader.sha.hexdigest()
 
 
 class ArchiveWriter:
@@ -414,21 +402,32 @@ class ArchiveWriter:
         return len(data)
 
 
-def send(stream, source, archive=False, only=None, checksum=None, on_bytes=None):
-    tree = Manifest()
+def send(stream, source, archive=False, *, entries=None, requested=None, hashes=None, on_bytes=None):
+    entries = inventory(source) if entries is None else entries
+    hashes = {} if hashes is None else hashes
     wire = ArchiveWriter(stream, archive)
     with tarfile.open(fileobj=wire, mode="w|", bufsize=BLOCK) as tar:
         tar.copybufsize = BLOCK
-        add(tar, source, "payload", tree, only, on_bytes)
-        if checksum is None:
-            checksum = tree.hexdigest()
+        # The inventory is in parent-first order. A single pass with set
+        # membership also covers the case where most files are unchanged.
+        for name, size in entries.items():
+            if requested is not None and name not in requested:
+                if size is None and not stat.S_ISDIR(entry_path(source, name).lstat().st_mode):
+                    raise ValueError(f"Source directory changed during transfer: {name}")
+                continue
+            path = entry_path(source, name)
+            digest = add(tar, path, name, size, on_bytes)
+            if name in hashes and hashes[name] != digest:
+                raise ValueError(f"Source changed during transfer: {path}")
+            hashes[name] = digest
+        checksum = tree_digest(entries, hashes)
         trailer = tarfile.TarInfo(END)
         trailer.size = len(checksum)
         tar.addfile(trailer, io.BytesIO(checksum.encode("ascii")))
     return checksum
 
 
-def unpack(stream, stage, verify_digest=True):
+def unpack(stream, stage, entries=None, requested=None, on_bytes=None):
     """Build a private tree without tar extraction, links or privileged metadata."""
     tree = Manifest()
     checksum = None
@@ -444,20 +443,20 @@ def unpack(stream, stage, verify_digest=True):
                         raise ValueError("Invalid transfer manifest.")
                     checksum = tar.extractfile(item).read().decode("ascii")
                     continue
-                parts = item.name.split("/")
-                if parts[0] != "payload" or any(part in ("", ".", "..") for part in parts):
-                    raise ValueError("Invalid transfer path.")
-                target = stage.joinpath(*parts)
+                target = entry_path(stage / "payload", item.name)
+                if item.name in recorded or (requested is not None and item.name not in requested):
+                    raise ValueError(f"Duplicate or unrequested entry: {item.name}")
+                if entries is not None:
+                    size = None if item.isdir() else item.size
+                    if entries[item.name] != size or (item.isdir() and item.size):
+                        raise ValueError(f"Incorrect transfer type or size: {item.name}")
+                if requested is not None:
+                    # A skipped parent may be absent in the private stage.
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if item.isdir():
-                    if verify_digest:
-                        target.mkdir(mode=0o700)
-                    else:
-                        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    tree.record(item.name, None)
+                    target.mkdir(mode=0o700)
                     recorded[item.name] = None
                 elif item.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
-                    if not verify_digest:
-                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     with target.open("xb") as handle:
                         src = tar.extractfile(item)
                         while True:
@@ -465,16 +464,13 @@ def unpack(stream, stage, verify_digest=True):
                             if not data:
                                 break
                             handle.write(data)
-                            if stream is not None and getattr(stream, "on_bytes", None):
-                                stream.on_bytes(len(data))
-                    sha = hashlib.sha256()
-                    with target.open("rb") as handle:
-                        for data in iter(lambda: handle.read(BLOCK), b""):
-                            sha.update(data)
-                    tree.record(item.name, sha.hexdigest())
-                    recorded[item.name] = sha.hexdigest()
+                            if on_bytes is not None:
+                                on_bytes(len(data))
+                    recorded[item.name] = hash_file(target, item.size)
                 else:
                     raise ValueError("Unsupported transfer entry.")
+                if requested is None:
+                    tree.record(item.name, recorded[item.name])
                 modes.append((target, item.mode))
         # A clean EOF between gzip members can still truncate the tar after
         # its manifest. Require both end blocks and the writer's record padding.
@@ -484,15 +480,9 @@ def unpack(stream, stage, verify_digest=True):
             pass
         if checksum is None or not modes or wire.tell() != expected_size:
             raise ValueError("Incomplete transfer.")
-    if verify_digest and checksum != tree.hexdigest():
+    if requested is None and checksum != tree.hexdigest():
         raise ValueError("SHA-256 verification failed.")
     return checksum, modes, recorded
-
-
-def _note_bytes(stream, count):
-    callback = getattr(stream, "on_bytes", None)
-    if callback is not None and count:
-        callback(count)
 
 
 def check_target(source, target, atomic):
@@ -537,49 +527,39 @@ def publish(source, target, atomic):
     return True
 
 
-def recheck_skipped(root, manifest, names):
-    chosen = set(names)
-    for name, digest, _size in manifest["entries"]:
-        if name in chosen:
-            continue
-        path = entry_path(root, name)
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"Refusing to replace a symbolic link: {path}")
-        if digest is None and not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"Destination type conflict: {path}")
-        if digest is not None and not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"Destination type conflict: {path}")
-
-
-def verify_skipped(root, manifest, recorded, trailer):
-    tree = Manifest()
-    for name, digest, _size in manifest["entries"]:
+def verify_merge(target, entries, requested, hashes, recorded, trailer):
+    if recorded.keys() != requested:
+        raise ValueError("Received entries differ from the requested transfer.")
+    for name, size in entries.items():
         if name in recorded:
-            got = recorded[name]
-        elif digest is None:
-            got = None
-        else:
-            got = hash_file(entry_path(root, name))
-        if got != digest:
-            raise ValueError("SHA-256 verification failed.")
-        tree.record(name, got)
-    if tree.hexdigest() != trailer:
+            digest = recorded[name]
+            if name in hashes and hashes[name] != digest:
+                raise ValueError("SHA-256 verification failed.")
+            hashes[name] = digest
+            continue
+        path = entry_path(target, name)
+        mode = path.lstat().st_mode
+        if size is None:
+            if not stat.S_ISDIR(mode):
+                raise ValueError(f"Destination type conflict: {path}")
+        elif not stat.S_ISREG(mode) or hash_file(path, size) != hashes[name]:
+            raise ValueError(f"Skipped file changed during transfer: {path}")
+    if tree_digest(entries, hashes) != trailer:
         raise ValueError("SHA-256 verification failed.")
 
 
-def receive(stream, target, atomic=False, finish=None, manifest=None, send_names=None):
+def receive(stream, target, atomic=False, finish=None, *, entries=None, requested=None,
+            hashes=None, on_bytes=None):
     # During a merge only the directory itself needs to be writable. For
     # single-rename delivery the staged copy has to sit beside the target.
     merging = not atomic and not target.is_symlink() and target.is_dir()
     with tempfile.TemporaryDirectory(dir=target if merging else target.parent, prefix=".sshgo-") as tmp:
         stage = Path(tmp)
-        checksum, modes, recorded = unpack(stream, stage, verify_digest=manifest is None)
-        if manifest is not None:
-            verify_skipped(target, manifest, recorded, checksum)
-            recheck_skipped(target, manifest, send_names or ())
+        checksum, modes, recorded = unpack(stream, stage, entries, requested, on_bytes)
         if finish is not None:
             finish()
+        if requested is not None:
+            verify_merge(target, entries, requested, hashes, recorded, checksum)
         payload = stage / "payload"
         check_target(payload, target, atomic)
         mask = os.umask(0o077)
@@ -588,13 +568,6 @@ def receive(stream, target, atomic=False, finish=None, manifest=None, send_names
             path.chmod((mode & 0o777 & ~mask) | (0o700 if path.is_dir() else 0))
         publish(payload, target, atomic)
     return checksum
-
-
-def _reply(manifest, root):
-    try:
-        return compare_manifest(manifest, root)
-    except (OSError, ValueError) as exc:
-        return {"error": str(exc)}
 
 
 def _write_dest(stream, path):
@@ -627,49 +600,34 @@ def _parse_dest(line):
 
 def remote():
     # Paths arrive as JSON on stdin, never as remote shell syntax.
-    incoming = Pushback(sys.stdin.buffer)
+    incoming = sys.stdin.buffer
     outgoing = sys.stdout.buffer
-    request = json.loads(incoming.read_line(1024 * 1024) or b"")
+    request = read_control(incoming)
     path = os.path.expanduser(request["path"])
-    skip = bool(request.get("skip", True))
+    atomic = request["atomic"]
+    entries = requested = hashes = None
     if request["upload"]:
         target = destination(path, request["basename"])
-        send_names = None
-        manifest = None
-        if skip:
-            manifest = load_manifest(incoming.read_line(MANIFEST_LIMIT))
-            reply = _reply(manifest, target)
-            write_bytes(outgoing, json.dumps(reply, ensure_ascii=True).encode("ascii") + b"\n")
-            if "error" in reply:
-                raise ValueError(reply["error"])
-            send_names = reply["send"]
         _write_dest(outgoing, path)
-        if skip and not send_names:
-            write_bytes(outgoing, b"sshgo-ok " + manifest["digest"].encode("ascii") + b"\n")
-            return
-        checksum = receive(
-            incoming, target, request["atomic"], manifest=manifest, send_names=send_names,
-        )
+        if not atomic:
+            entries, requested, hashes = request_files(incoming, outgoing, target)
+        if requested == set():
+            checksum = tree_digest(entries, hashes)
+        else:
+            checksum = receive(incoming, target, atomic, entries=entries, requested=requested, hashes=hashes)
         write_bytes(outgoing, b"sshgo-ok " + checksum.encode("ascii") + b"\n")
         return
     source = source_path(path)
-    files, nbytes = preflight_tree(source)
-    if skip:
-        manifest = manifest_of(source)
-        write_bytes(outgoing, dump_manifest(manifest))
-        reply = json.loads(incoming.read_line(MANIFEST_LIMIT) or b"")
-        if reply.get("error"):
-            raise ValueError(reply["error"])
-        names = reply.get("send") or []
-        if not names:
-            write_bytes(outgoing, b"sshgo-skip " + manifest["digest"].encode("ascii") + b"\n")
+    entries = inventory(source)
+    if atomic:
+        _write_size(outgoing, *totals(entries))
+    else:
+        requested, hashes = offer_files(incoming, outgoing, source, entries)
+        if not requested:
+            checksum = tree_digest(entries, hashes)
+            write_bytes(outgoing, b"sshgo-skip " + checksum.encode("ascii") + b"\n")
             return
-        sent_files, sent_bytes = sent_totals(manifest, names)
-        _write_size(outgoing, sent_files, sent_bytes)
-        send(outgoing, source, request["archive"], set(names), manifest["digest"])
-        return
-    _write_size(outgoing, files, nbytes)
-    send(outgoing, source, request["archive"])
+    send(outgoing, source, request["archive"], entries=entries, requested=requested, hashes=hashes)
 
 
 def require_peer(child):
@@ -700,17 +658,13 @@ def transfer(transport, host, upload, local, remote_path, flags):
     basename = source_name(local if upload else remote_path)
     source = source_path(local) if upload else None
     target = None if upload else destination(local, basename)
-    skip = "--atomic" not in flags
-    request = dict(upload=upload, path=remote_path, basename=basename, archive="--archive" in flags,
-                   atomic="--atomic" in flags, skip=skip)
-    manifest = None
-    manifest_line = b""
-    files = nbytes = 0
+    atomic = "--atomic" in flags
+    request = dict(upload=upload, path=remote_path, basename=basename,
+                   archive="--archive" in flags, atomic=atomic)
+    # Validate every local entry before even starting SSH.
+    entries = inventory(source) if upload else None
     if upload:
-        files, nbytes = preflight_tree(source)
-        if skip:
-            manifest = manifest_of(source)
-            manifest_line = dump_manifest(manifest)
+        files, nbytes = totals(entries)
         _print_totals(files, nbytes)
     # Bootstrap a single uninstalled peer over the authenticated SSH channel.
     # A fixed byte count leaves stdin positioned at the JSON request.
@@ -732,94 +686,52 @@ def transfer(transport, host, upload, local, remote_path, flags):
 
         try:
             require_peer(child)
-            remote_out = Pushback(child.stdout)
-            child.stdin.write(code)
-            child.stdin.write(json.dumps(request).encode("ascii") + b"\n")
-            child.stdin.flush()
+            incoming = child.stdout
+            outgoing = child.stdin
+            outgoing.write(code)
+            write_control(outgoing, request)
+            requested = hashes = None
             if upload:
-                send_names = None
-                if skip:
-                    child.stdin.write(manifest_line)
-                    child.stdin.flush()
-                    reply = json.loads(remote_out.read_line(MANIFEST_LIMIT) or b"")
-                    if reply.get("error"):
-                        raise ValueError(reply["error"])
-                    send_names = reply.get("send") or []
-                dest_path = _parse_dest(remote_out.read_line(8192))
+                dest_path = _parse_dest(incoming.readline(8193))
                 if remote_path == "~":
                     print(f"  {'To':<10} {dest_path}", file=sys.stderr)
-                if skip and not send_names:
-                    receipt = remote_out.read_line(128)
-                    finish()
-                    if receipt != b"sshgo-ok " + manifest["digest"].encode("ascii") + b"\n":
-                        raise ValueError("Missing or invalid upload confirmation.")
-                    print("  unchanged, 0 B sent", file=sys.stderr)
-                    _print_verified(manifest["digest"])
-                    return
-                progress = Progress(sent_totals(manifest, send_names)[1] if skip else nbytes)
-                skipped = unchanged_count(manifest, send_names) if skip else 0
-                if skipped:
-                    print(f"  skipping {skipped} unchanged files", file=sys.stderr)
-                checksum = send(
-                    child.stdin, source, request["archive"],
-                    None if not skip else set(send_names),
-                    None if not skip else manifest["digest"],
-                    progress.add,
-                )
-                child.stdin.close()
-                receipt = remote_out.read_line(128)
+                if not atomic:
+                    requested, hashes = offer_files(incoming, outgoing, source, entries)
+            else:
+                if atomic:
+                    files, nbytes = _parse_size(incoming.readline(65))
+                else:
+                    entries, requested, hashes = request_files(incoming, outgoing, target)
+                    files, nbytes = totals(entries)
+                _print_totals(files, nbytes)
+                outgoing.close()
+
+            unchanged = requested == set()
+            if unchanged:
+                checksum = tree_digest(entries, hashes)
+            else:
+                if requested is not None:
+                    sent_files, nbytes = totals(entries, requested)
+                    if sent_files < files:
+                        print(f"  skipping {files - sent_files} unchanged files", file=sys.stderr)
+                progress = Progress(nbytes)
+                if upload:
+                    checksum = send(outgoing, source, request["archive"], entries=entries,
+                                    requested=requested, hashes=hashes, on_bytes=progress.add)
+                else:
+                    checksum = receive(incoming, target, atomic, finish, entries=entries,
+                                       requested=requested, hashes=hashes, on_bytes=progress.add)
+            if upload or unchanged:
+                outgoing.close()
+                receipt = incoming.readline(128)
                 finish()
-                if receipt != b"sshgo-ok " + checksum.encode("ascii") + b"\n":
-                    raise ValueError("Missing or invalid upload confirmation.")
+                expected = b"sshgo-ok " if upload else b"sshgo-skip "
+                if receipt != expected + checksum.encode("ascii") + b"\n":
+                    raise ValueError("Missing or invalid transfer confirmation.")
+            if unchanged:
+                print("  unchanged, 0 B sent", file=sys.stderr)
+            else:
                 progress.finish()
-                _print_verified(checksum)
-                return
-            if skip:
-                manifest = load_manifest(remote_out.read_line(MANIFEST_LIMIT))
-                try:
-                    reply = compare_manifest(manifest, target)
-                except (OSError, ValueError) as exc:
-                    reply = {"error": str(exc)}
-                child.stdin.write(json.dumps(reply, ensure_ascii=True).encode("ascii") + b"\n")
-                child.stdin.flush()
-                if reply.get("error"):
-                    child.stdin.close()
-                    finish()
-                    raise ValueError(reply["error"])
-                send_names = reply["send"]
-                full_files, full_bytes = manifest_totals(manifest)
-                if not send_names:
-                    child.stdin.close()
-                    line = remote_out.read_line(128)
-                    finish()
-                    match = re.fullmatch(rb"sshgo-skip ([0-9a-f]{64})\n", line or b"")
-                    if not match or match.group(1).decode("ascii") != manifest["digest"]:
-                        raise ValueError("Missing or invalid download confirmation.")
-                    _print_totals(full_files, full_bytes)
-                    print("  unchanged, 0 B sent", file=sys.stderr)
-                    _print_verified(manifest["digest"])
-                    return
-                sent_files, sent_bytes = _parse_size(remote_out.read_line(64))
-                _print_totals(full_files, full_bytes)
-                skipped = unchanged_count(manifest, send_names)
-                if skipped:
-                    print(f"  skipping {skipped} unchanged files", file=sys.stderr)
-                progress = Progress(sent_bytes)
-                remote_out.on_bytes = progress.add
-                child.stdin.close()
-                checksum = receive(
-                    remote_out, target, request["atomic"], finish, manifest, send_names,
-                )
-                progress.finish()
-                _print_verified(checksum)
-                return
-            child.stdin.close()
-            got_files, got_bytes = _parse_size(remote_out.read_line(64))
-            _print_totals(got_files, got_bytes)
-            progress = Progress(got_bytes)
-            remote_out.on_bytes = progress.add
-            checksum = receive(remote_out, target, request["atomic"], finish)
-            progress.finish()
             _print_verified(checksum)
         finally:
             child.stdout.close()

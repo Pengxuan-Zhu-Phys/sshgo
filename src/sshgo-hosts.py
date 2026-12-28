@@ -18,13 +18,17 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+
+# python -I omits the installed library directory from sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sshgo_ssh import effective_config, jump_arguments, split_jumps  # noqa: E402
 
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_DEPTH = 16
 ENDPOINT_TIMEOUT = 2.0
 ENDPOINT_WORKERS = 8
-HOST_TOKENS = frozenset("hnprCkj")
 SKIP = object()
 
 
@@ -123,58 +127,27 @@ def _logical_text(data):
     return "".join(parts)
 
 
-def _tokens(line):
-    found = []
-    index = 0
-    size = len(line)
-    while index < size:
-        while index < size and line[index] in " \t":
-            index += 1
-        if index >= size or line[index] == "#":
-            break
-        if line[index] == '"':
-            index += 1
-            buf = []
-            closed = False
-            while index < size:
-                if line[index] == '"':
-                    closed = True
-                    index += 1
-                    break
-                if line[index] == "\\" and index + 1 < size:
-                    buf.append(line[index + 1])
-                    index += 2
-                    continue
-                buf.append(line[index])
-                index += 1
-            if not closed:
-                raise ConfigError("unclosed quote")
-            found.append("".join(buf))
-            continue
-        buf = []
-        while index < size and line[index] not in " \t#\"":
-            if line[index] == "\\" and index + 1 < size:
-                buf.append(line[index + 1])
-                index += 2
-                continue
-            buf.append(line[index])
-            index += 1
-        if buf:
-            found.append("".join(buf))
-    return found
-
-
-def _keyword(tokens):
-    raw = tokens[0]
-    rest = list(tokens[1:])
-    if "=" in raw:
-        key, _, first = raw.partition("=")
-        if first:
-            rest.insert(0, first)
-        return key.lower(), rest
-    if rest and rest[0] == "=":
-        rest = rest[1:]
-    return raw.lower(), rest
+def _directive(line):
+    # The optional '=' separates the keyword only. Leave commands and other
+    # opaque values to OpenSSH, including their quoting and shell syntax.
+    match = re.match(r"^[ \t]*([a-zA-Z]+)(?:[ \t]*=[ \t]*|[ \t]+|$)", line)
+    if not match:
+        return "", []
+    key = match[1].lower()
+    if key not in ("host", "match", "include"):
+        return key, []
+    try:
+        lexer = shlex.shlex(line[match.end():], posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        args = []
+        for token in lexer:
+            if token.startswith("#"):
+                break
+            args.append(token)
+        return key, args
+    except ValueError as exc:
+        raise ConfigError("unclosed quote or escape") from exc
 
 
 def _match_pattern(pattern, name):
@@ -246,27 +219,31 @@ def _parse_file(path, depth, stack, gates, anchor, version, aliases, seen, opene
     current = None
     closed = False
     for line in _logical_text(data).split("\n"):
-        tokens = _tokens(line)
-        if not tokens:
-            continue
-        key, args = _keyword(tokens)
+        key, args = _directive(line)
         if key == "host":
             closed = False
             current = args
+            excluded = [pattern[1:] for pattern in args if pattern.startswith("!")]
             for name in args:
                 if any(char in name for char in "*?!"):
                     continue
-                if name not in seen and _passes(gates, name):
+                if any(_match_pattern(pattern, name) for pattern in excluded):
+                    continue
+                if name and name not in seen and _passes(gates, name):
                     seen.add(name)
                     aliases.append(name)
             continue
         if key == "match":
-            if args == ["all"]:
+            # Match may depend on runtime state and on files we cannot
+            # enumerate. Never reuse resolved endpoints for such a config.
+            opened[None] = None
+            closed = True
+            current = None
+            if len(args) == 1 and args[0].lower() == "all":
                 closed = False
-                current = None
-            else:
-                closed = True
-                current = None
+            elif len(args) == 2 and args[0].lower() in {"host", "originalhost"}:
+                closed = False
+                current = args[1].split(",")
             continue
         if key != "include" or closed:
             continue
@@ -276,13 +253,14 @@ def _parse_file(path, depth, stack, gates, anchor, version, aliases, seen, opene
         for argument in args:
             pattern = _include_patterns(argument, anchor, version)
             if pattern is SKIP:
+                opened[None] = None
                 continue
             matches = sorted(glob.glob(pattern))
             if not matches and not glob.has_magic(pattern) and os.path.lexists(pattern):
                 matches = [pattern]
             for match in matches:
                 try:
-                    info = os.lstat(match)
+                    os.lstat(match)
                 except OSError as exc:
                     raise ConfigError(f"unreadable file: {match}") from exc
                 if not os.path.isfile(match) or os.path.isdir(match):
@@ -292,7 +270,7 @@ def _parse_file(path, depth, stack, gates, anchor, version, aliases, seen, opene
 
 
 def list_aliases(config_path):
-    """Return (aliases, stamp). Stamp entries are (realpath, size, mtime_ns, sha256)."""
+    """Return aliases and a file stamp, or None for a dynamic configuration."""
     path = os.path.expanduser(config_path)
     if not os.path.exists(path):
         raise MissingConfig(path)
@@ -302,7 +280,7 @@ def list_aliases(config_path):
     opened = {}
     _parse_file(path, 0, (), [], os.path.dirname(os.path.abspath(path)), _version(),
                 aliases, set(), opened)
-    stamp = tuple(sorted(opened.values(), key=lambda item: item[0]))
+    stamp = None if None in opened else tuple(sorted(opened.values()))
     return aliases, stamp
 
 
@@ -324,6 +302,9 @@ def _load_cache(path):
     if _symlink_blocked(path) or not os.path.isfile(path):
         return None
     try:
+        # Bound staleness from changes outside the user config, e.g. /etc/ssh.
+        if not 0 <= time.time() - os.stat(path).st_mtime < 60:
+            return None
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         stamp = tuple(tuple(item) for item in payload["stamp"])
@@ -376,32 +357,8 @@ def _save_cache(path, stamp, aliases, endpoints):
 
 
 def _ssh_g(ssh_bin, target, timeout):
-    try:
-        proc = subprocess.Popen(
-            [ssh_bin, "-G", "-o", "LogLevel=ERROR", "--", target],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-        )
-    except OSError:
-        return None
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.wait()
-        return None
-    if proc.returncode != 0:
-        return None
-    parsed = {}
-    for line in out.decode("utf-8", "surrogateescape").splitlines():
-        if " " in line:
-            key, value = line.split(" ", 1)
-            parsed[key] = value
-    if not {"user", "hostname", "port"} <= parsed.keys():
-        return None
-    return parsed
+    parsed = effective_config(ssh_bin, ["--", target], timeout)
+    return parsed if {"user", "hostname", "port"} <= parsed.keys() else None
 
 
 def _query_all(aliases, ssh_bin):
@@ -430,6 +387,9 @@ def _query_all(aliases, ssh_bin):
 
 def endpoints(aliases, stamp, cache_path, ssh_bin):
     """Return (user, hostname, port) or None for each alias. Failures are not cached."""
+    if stamp is None:
+        live = _query_all(aliases, ssh_bin)
+        return [live.get(alias) for alias in aliases]
     cached = _load_cache(cache_path)
     stored = {}
     if cached and cached["stamp"] == tuple(stamp) and cached["aliases"] == list(aliases):
@@ -479,6 +439,10 @@ def valid_forward_host(host):
 HOP_OPTIONS = (
     "BatchMode=yes",
     "StrictHostKeyChecking=yes",
+    "NoHostAuthenticationForLocalhost=no",
+    "AddKeysToAgent=no",
+    "ForkAfterAuthentication=no",
+    "ProxyUseFdpass=no",
     "UpdateHostKeys=no",
     "CheckHostIP=no",
     "NumberOfPasswordPrompts=0",
@@ -495,30 +459,25 @@ HOP_OPTIONS = (
 )
 
 
-def _split_jumps(value):
-    if value is None or value == "" or value == "none":
-        return []
-    hops = [item.strip() for item in value.split(",")]
-    if any(not hop or hop.startswith("-") for hop in hops):
-        raise ValueError("invalid ProxyJump hop")
-    return hops
-
-
 def _flatten(ssh_bin, hops, depth, seen):
     if depth > MAX_DEPTH:
         raise ValueError("proxyjump depth exceeds 16")
     route = []
-    for hop in hops:
-        if hop in seen:
+    for index, hop in enumerate(hops):
+        if hop in seen or any(item["hop"] == hop for item in route):
             raise ValueError("proxyjump depth exceeds 16")
-        parsed = _ssh_g(ssh_bin, hop, 10)
-        if not parsed:
+        parsed = effective_config(ssh_bin, jump_arguments(hop), 10)
+        if not {"hostname", "port", "user"} <= parsed.keys():
             raise ValueError(f"could not resolve jump host {hop}")
         if parsed.get("proxycommand") not in (None, "", "none"):
             raise HopUsesProxyCommand()
-        nested = _split_jumps(parsed.get("proxyjump"))
+        # OpenSSH passes an explicit prefix (-J a for a,b) to the
+        # next hop. That prefix overrides b's own ProxyJump directive.
+        nested = split_jumps(parsed.get("proxyjump")) if index == 0 else []
         if nested:
             route.extend(_flatten(ssh_bin, nested, depth + 1, seen | {hop}))
+        if len(route) + depth > MAX_DEPTH:
+            raise ValueError("proxyjump depth exceeds 16")
         route.append({
             "hop": hop,
             "hostname": parsed["hostname"],
@@ -534,9 +493,8 @@ def _hop_argv(ssh_bin, hop, dest_host, dest_port, inner):
     for option in HOP_OPTIONS:
         argv.extend(["-o", option])
     argv.extend(["-o", "ProxyJump=none"])
-    if inner:
-        argv.extend(["-o", "ProxyCommand=" + inner])
-    argv.extend(["-W", f"[{dest_host}]:{dest_port}", "--", hop])
+    argv.extend(["-o", "ProxyCommand=" + (inner or "none")])
+    argv.extend(["-W", f"[{dest_host}]:{dest_port}", *jump_arguments(hop)])
     return argv
 
 
@@ -560,7 +518,7 @@ def _outer_argv(ssh_bin, target, chain):
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
         "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no",
         "-o", "NoHostAuthenticationForLocalhost=no",
-        "-o", "ControlPath=none", "-o", "ProxyCommand=" + chain, "-o", "ClearAllForwardings=yes",
+        "-o", "ControlPath=none", "-o", "ProxyUseFdpass=no", "-o", "ProxyCommand=" + chain, "-o", "ClearAllForwardings=yes",
         "-o", "ForkAfterAuthentication=no", "-o", "PermitLocalCommand=no", "-o", "AddKeysToAgent=no",
         "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "Tunnel=no",
         "-o", "RemoteCommand=none", "-o", "SessionType=default", "-o", "LogLevel=ERROR",
@@ -573,7 +531,7 @@ def _outer_argv(ssh_bin, target, chain):
 
 
 def probe_jump(target, hostname, port, jumps, ssh_bin):
-    route = _flatten(ssh_bin, _split_jumps(jumps), 1, set())
+    route = _flatten(ssh_bin, split_jumps(jumps), 1, set())
     if not route:
         raise ValueError("invalid ProxyJump hop")
     chain = _chain(route, hostname, port, ssh_bin)

@@ -22,6 +22,7 @@ class Show(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         key = self.home / ".ssh"
         key.mkdir()
         self.identity = key / "id_real"
@@ -93,6 +94,12 @@ class Show(unittest.TestCase):
         self.assertNotIn("/tmp/evil-proxy", text)
         self.assertNotIn("proxycommand", text.lower())
         self.assertTrue(all(line.startswith("-G ") for line in self.log.read_text().splitlines()))
+
+    def test_tilde_identity_paths_are_expanded_before_checking_disk(self):
+        result = self.show("identityfile ~/.ssh/id_missing\nidentityfile ~/.ssh/id_real\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.identity), result.stdout)
+        self.assertNotIn("none on disk", result.stdout)
 
     def test_lists_an_identity_on_disk_and_a_real_jump(self):
         result = self.show(textwrap.dedent(f"""\

@@ -23,6 +23,7 @@ class RecentHosts(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(SRC / "sshgo-hosts.py", self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.auth_log = self.home / "auth-log"
         self.auth_rc = self.home / "auth-rc"
         self.auth_rc.write_text("0\n")
@@ -42,6 +43,7 @@ class RecentHosts(unittest.TestCase):
         self.env.update(
             HOME=str(self.home),
             SSHGO_LIBDIR=str(self.lib),
+            SSHGO_SSH_BIN="/usr/bin/false",
             XDG_CONFIG_HOME=str(self.home / "xdg"),
             TEST_AUTH_LOG=str(self.auth_log),
             TEST_AUTH_RC=str(self.auth_rc),
@@ -129,6 +131,15 @@ class RecentHosts(unittest.TestCase):
         marked = [line for line in tty_list.splitlines() if "recent" in line]
         self.assertTrue(any(" b " in line for line in marked), tty_list)
         self.assertFalse(any(" c " in line and "recent" in line for line in tty_list.splitlines()), tty_list)
+
+    def test_remember_preserves_caller_umask(self):
+        result = subprocess.run(
+            ["zsh", "-f", "-c", 'source "$0"; hosts=(a); umask 022; _sshgo_remember a; umask', str(ZSH)],
+            env=self.env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(int(result.stdout.strip(), 8), 0o022)
+        self.assertEqual(stat_mode(self.recent) & 0o777, 0o600)
 
     def test_ninth_alias_drops_the_oldest(self):
         for name in ("a", "b", "c", "d", "e", "f", "g", "h", "i"):

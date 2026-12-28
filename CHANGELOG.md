@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+- Save passwords after confirmed logins on OpenSSH clients that report the process ID without a binary name, including Ubuntu 24.04.
+- Check incremental transfers against the requested paths, sizes and types, including empty directories. Reject filename collisions before publishing. Skip unchanged read-only files and hash new files while sending.
+- Announce tunnels after OpenSSH binds the local port. Avoid probe connections and clean up the SSH child on interruption.
+- Resolve jump hosts and explicit ports consistently for login and diagnostics. Skip keyring access in `--manual doctor` and refresh dynamic host settings.
+- Handle quoted aliases, `Host =name`, home-relative identity files and upload directory symlinks with trailing slashes.
+
 ## 1.0.6 — 2026-12-28
 - List explicit aliases from `Include` files. A piped `sshgo --list` stays in config order. Recent hosts reorder only the interactive picker, and shell completion uses that listing without opening SSH.
 - Skip unchanged files on a repeated directory transfer when the relative path, size, and SHA-256 match. Keep progress on stderr. Reject an upload that contains a symbolic link before SSH starts. Fall back to SFTP only when streaming is unavailable before any payload and `--archive`, `--verify`, and `--atomic` are not set.

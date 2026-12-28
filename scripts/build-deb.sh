@@ -19,6 +19,7 @@ files = {
     'usr/lib/sshgo/sshgo-transfer.py': (root / 'src/sshgo-transfer.py', 0o644),
     'usr/lib/sshgo/sshgo-config.py': (root / 'src/sshgo-config.py', 0o644),
     'usr/lib/sshgo/sshgo-hosts.py': (root / 'src/sshgo-hosts.py', 0o644),
+    'usr/lib/sshgo/sshgo_ssh.py': (root / 'src/sshgo_ssh.py', 0o644),
     'usr/lib/sshgo/sshgo-auth': (root / 'src/sshgo-auth', 0o755),
     'usr/lib/sshgo/sshgo-askpass': (root / 'src/sshgo-askpass', 0o755),
     'usr/share/zsh/vendor-completions/_sshgo': (root / 'src/_sshgo', 0o644),

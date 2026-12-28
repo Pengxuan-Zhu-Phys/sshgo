@@ -24,6 +24,7 @@ class HostListing(unittest.TestCase):
         self.lib = self.home / "lib"
         self.lib.mkdir()
         shutil.copyfile(HELPER, self.lib / "sshgo-hosts.py")
+        shutil.copyfile(SRC / "sshgo_ssh.py", self.lib / "sshgo_ssh.py")
         self.ssh_log = self.home / "ssh-calls"
         stub = self.home / "ssh-stub"
         stub.write_text(
@@ -243,6 +244,36 @@ class HostListing(unittest.TestCase):
         third = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(third.returncode, 0, third.stderr)
         self.assertEqual(self.ssh_log.read_text().count("\n"), 2)
+
+        cache = self.home / "config/sshgo/cache/endpoints-v1.json"
+        os.utime(cache, (0, 0))
+        expired = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertEqual(self.ssh_log.read_text().count("\n"), 3)
+
+    def test_alias_quotes_equals_negation_and_match_include(self):
+        self.plant(
+            "Host 'lab'\nHost =work\nHost gone keep !gone\n"
+            "Match host dev*,!dev-old\n  Include 'dev hosts'\nHost end\n",
+            **{"dev hosts": "Host dev-a dev-old other\n"},
+        )
+        result = self.run_list()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "lab\nwork\nkeep\ndev-a\nend\n")
+
+    def test_match_include_endpoint_is_always_resolved_by_openssh(self):
+        options = self.ssh / "options"
+        cfg = self.ssh / "config"
+        self.plant(f'Match host lab\n  Include "{options}"\nHost lab\n  User tester\n')
+        self.stub.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F "{cfg}" "$@"\n')
+        env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / "xdg"),
+                   SSHGO_SSH_BIN=str(self.stub))
+        for host in ("first", "second"):
+            options.write_text(f"HostName {host}.example\n")
+            result = subprocess.run(["python3", "-I", str(HELPER), "endpoints"],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f"lab\ttester\t{host}.example\t22\n")
 
     def test_oversized_config_is_a_parse_failure(self):
         payload = "Host later\n" + ("# pad\n" * (8 * 1024 * 1024 // 6))

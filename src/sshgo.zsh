@@ -195,7 +195,7 @@ _sshgo_command_help() {
       _sshgo_ui 1 command '--dry-run' 'Preview changes without creating files' ;;
   esac
   case "$topic" in
-    tunnel|session|screen|setup|warpify|vscode-server|download|upload|speed)
+    doctor|tunnel|session|screen|setup|warpify|vscode-server|download|upload|speed)
       _sshgo_ui 1 command '--manual' 'Skip the keyring (before command)' ;;
     forget)
       _sshgo_ui 1 command '--yes' 'Delete without a confirmation prompt' ;;
@@ -294,7 +294,7 @@ _sshgo_recent() {
   done < "$recent_file"
 }
 
-_sshgo_remember() {
+_sshgo_remember() (
   # `path` is tied to PATH in zsh. A local with that name would hide mkdir.
   local target="$1" recent_file line found=0
   local -a kept
@@ -325,7 +325,7 @@ _sshgo_remember() {
   local rc=$?
   command rm -f -- "$temporary" 2>/dev/null
   return $rc
-}
+)
 
 _sshgo_screen_order() {
   display=()
@@ -395,7 +395,7 @@ _sshgo_hosts() {
 }
 
 _sshgo_doctor() {
-  local target="$1" endpoint="$2" config="$3" diagnostic proxyjump proxycommand
+  local target="$1" endpoint="$2" config="$3" use_keyring="$4" diagnostic proxyjump proxycommand
   local -i rc=1
   local ssh_bin helper
   _sshgo_ui 1 header 'SSH connection check'
@@ -476,7 +476,7 @@ _sshgo_doctor() {
       hostname=$(_sshgo_config_value "$config" hostname)
       port=$(_sshgo_config_value "$config" port)
       auth="$(_sshgo_libdir)/sshgo-auth"
-      if [[ -n "$account" && -n "$hostname" && -n "$port" && -x "$auth" ]]; then
+      if (( use_keyring )) && [[ -n "$account" && -n "$hostname" && -n "$port" && -x "$auth" ]]; then
         if command "$auth" --exists "$account" "$hostname" "$port" >/dev/null 2>&1; then
           printf '%s\n' 'A saved sshgo password exists for this endpoint. This probe does not use it.' >&2
         fi
@@ -825,7 +825,7 @@ _sshgo_check_upload_dir() {
   if (( use_keyring )) && [[ -x "$auth" ]] && command -v python3 >/dev/null 2>&1; then
     transport="$auth"
   fi
-  script=$'import os, sys\npath = sys.argv[1]\nif os.path.islink(path):\n    sys.exit("sshgo: upload directory cannot be a symlink: " + path)\nif not os.path.isdir(path):\n    sys.exit("sshgo: upload directory is not a directory: " + path)\nif not os.access(path, os.W_OK | os.X_OK):\n    sys.exit("sshgo: upload directory is not writable: " + path)\nsys.stdout.write("sshgo-dir-ok\\t" + path + "\\n")\n'
+  script=$'import os, sys\nfrom pathlib import Path\npath = sys.argv[1]\nif Path(path).is_symlink():\n    sys.exit("sshgo: upload directory cannot be a symlink: " + path)\nif not os.path.isdir(path):\n    sys.exit("sshgo: upload directory is not a directory: " + path)\nif not os.access(path, os.W_OK | os.X_OK):\n    sys.exit("sshgo: upload directory is not writable: " + path)\nsys.stdout.write("sshgo-dir-ok\\t" + path + "\\n")\n'
   remote="python3 -c ${(qq)script} ${(qq)directory}"
   errfile=$(command mktemp) || return 1
   output=$(command "$transport" -T \
@@ -849,11 +849,7 @@ _sshgo_check_upload_dir() {
 }
 
 _sshgo_forget() {
-  local target="$1" confirm="$2" config account hostname port answer auth rc
-  config=$(command "$(_sshgo_ssh_bin)" -G -o LogLevel=ERROR -- "$target" 2>/dev/null) || {
-    _sshgo_ui 2 error "Could not resolve the SSH configuration for $target."
-    return 2
-  }
+  local target="$1" confirm="$2" config="$3" account hostname port answer auth rc
   account=$(_sshgo_config_value "$config" user)
   hostname=$(_sshgo_config_value "$config" hostname)
   port=$(_sshgo_config_value "$config" port)
@@ -960,7 +956,7 @@ sshgo() {
     --download) mode=download; usage='sshgo [--manual] --download HOST REMOTE [LOCAL] [OPTIONS]'; min_args=2; max_args=3 ;;
     --upload) mode=upload; usage='sshgo [--manual] --upload HOST LOCAL [REMOTE] [OPTIONS]'; min_args=2; max_args=3 ;;
     show) mode=show; usage='sshgo show HOST' ;;
-    doctor) mode=doctor; usage='sshgo doctor HOST' ;;
+    doctor) mode=doctor; usage='sshgo [--manual] doctor HOST' ;;
     export) mode=export; usage='sshgo export FILE.yaml' ;;
     import) mode=import; usage='sshgo import FILE.yaml' ;;
     tunnel)
@@ -1278,80 +1274,18 @@ sshgo() {
     elif [[ -n "${SSHGO_SSH_BIN-}" ]]; then
       tunnel_bin="$SSHGO_SSH_BIN"
     fi
-    local tunnel_seconds="${SSHGO_TUNNEL_PROBE_SECONDS:-5}"
-    local tunnel_child tunnel_probe tunnel_state tunnel_rc
-    local -i tunnel_stop=0
+    # Keep the transport in the foreground. OpenSSH runs this command after
+    # setting up the forwards. A bind failure exits first. Both ports are
+    # decimal and the host was restricted to DNS/IP characters above.
+    local ready="127.0.0.1:${local_port} -> ${remote_host}:${remote_port} is open"
     command "$tunnel_bin" -N -T \
       -o ExitOnForwardFailure=yes -o ClearAllForwardings=no \
-      -o ForkAfterAuthentication=no \
-      -o ControlPath=none -o RemoteCommand=none -o PermitLocalCommand=no \
+      -o ForkAfterAuthentication=no -o ControlMaster=no -o ControlPersist=no \
+      -o ControlPath=none -o RemoteCommand=none \
+      -o "LocalCommand=echo '$ready'" -o PermitLocalCommand=yes \
       -L "127.0.0.1:${local_port}:${remote_host}:${remote_port}" \
-      -- "$target" &
-    tunnel_child=$!
-    trap 'tunnel_stop=1; kill "$tunnel_child" ${tunnel_probe-} 2>/dev/null' INT
-    command python3 -c '
-import socket, sys, time
-port = int(sys.argv[1])
-limit = float(sys.argv[2])
-deadline = time.monotonic() + limit
-while time.monotonic() < deadline:
-    try:
-        sock = socket.create_connection(("127.0.0.1", port), 0.2)
-    except OSError:
-        time.sleep(0.1)
-        continue
-    sock.close()
-    print("open")
-    raise SystemExit
-print("pending")
-' "$local_port" "$tunnel_seconds" >/dev/null &
-    tunnel_probe=$!
-    while kill -0 "$tunnel_probe" 2>/dev/null; do
-      if (( tunnel_stop )) || ! kill -0 "$tunnel_child" 2>/dev/null; then
-        kill "$tunnel_probe" 2>/dev/null
-        break
-      fi
-      sleep 0.05
-    done
-    wait "$tunnel_probe" 2>/dev/null
-    if (( tunnel_stop )); then
-      wait "$tunnel_child" 2>/dev/null
-      trap - INT
-      return 130
-    fi
-    if ! kill -0 "$tunnel_child" 2>/dev/null; then
-      wait "$tunnel_child"
-      tunnel_rc=$?
-      trap - INT
-      return "$tunnel_rc"
-    fi
-    if command python3 -c '
-import socket, sys
-try:
-    sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.2)
-except OSError:
-    raise SystemExit(1)
-sock.close()
-' "$local_port"; then
-      sleep 0.2
-      if kill -0 "$tunnel_child" 2>/dev/null; then
-        printf '%s\n' "127.0.0.1:${local_port} -> ${remote_host}:${remote_port} is open" >&2
-      else
-        wait "$tunnel_child"
-        tunnel_rc=$?
-        trap - INT
-        return "$tunnel_rc"
-      fi
-    else
-      printf '%s\n' "sshgo: tunnel process is running, but 127.0.0.1:${local_port} is not accepting connections yet." >&2
-    fi
-    wait "$tunnel_child"
-    tunnel_rc=$?
-    trap - INT
-    if (( tunnel_stop )); then
-      return 130
-    fi
-    return "$tunnel_rc"
+      -- "$target" >&2
+    return $?
   fi
   if [[ "$mode" == (session|screen) ]]; then
     _sshgo_parse_session_args "$mode" "$usage" "$@" || return $?
@@ -1428,14 +1362,14 @@ sock.close()
     _sshgo_ui 2 blank
     return 0
   fi
-  if [[ "$mode" == show || "$mode" == doctor ]]; then
-    ssh_config=$(command "$(_sshgo_ssh_bin)" -G -o LogLevel=ERROR -- "$target" 2>/dev/null) || {
+  if [[ "$mode" == (show|doctor|forget) ]]; then
+    ssh_config=$(command python3 -I "$(_sshgo_libdir)/sshgo_ssh.py" "$target" 2>/dev/null) || {
       _sshgo_ui 2 error "Could not resolve the SSH configuration for $target."
       return 2
     }
   fi
   if [[ "$mode" == forget ]]; then
-    _sshgo_forget "$target" "$forget_yes"
+    _sshgo_forget "$target" "$forget_yes" "$ssh_config"
     return $?
   fi
   if [[ "$mode" == show ]]; then
@@ -1463,7 +1397,7 @@ sock.close()
           if [[ "$idpath" == '~' ]]; then
             idpath="$HOME"
           elif [[ "$idpath" == '~/'* ]]; then
-            idpath="$HOME/${idpath#~/}"
+            idpath="$HOME/${idpath#\~/}"
           fi
           [[ -e "$idpath" && ! -d "$idpath" ]] && identities+=("$idpath") ;;
         identitiesonly) _sshgo_ui 1 field 'IdentitiesOnly' "$value" ;;
@@ -1501,7 +1435,7 @@ sock.close()
     account=$(_sshgo_config_value "$ssh_config" user)
     hostname=$(_sshgo_config_value "$ssh_config" hostname)
     port=$(_sshgo_config_value "$ssh_config" port)
-    _sshgo_doctor "$target" "${account}@${hostname}:${port}" "$ssh_config"
+    _sshgo_doctor "$target" "${account}@${hostname}:${port}" "$ssh_config" "$use_keyring"
     return $?
   fi
 

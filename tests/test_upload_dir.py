@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -72,6 +71,16 @@ class UploadDir(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"sshgo: upload directory cannot be a symlink: {link}", result.stderr)
         self.assertEqual(self.setting.read_text(), "/old/incoming\n")
+
+    def test_symlink_with_directory_suffix_is_still_rejected(self):
+        link = self.home / "linked"
+        link.symlink_to(self.remote, target_is_directory=True)
+        for suffix in ("/", "/.", "//./"):
+            with self.subTest(suffix=suffix):
+                result = self.run_setup(str(link) + suffix)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("cannot be a symlink", result.stderr)
+                self.assertEqual(self.setting.read_text(), "/old/incoming\n")
 
     def test_ssh_failure_keeps_the_saved_path(self):
         self.env["CHECK_MODE"] = "ssh-fail"
